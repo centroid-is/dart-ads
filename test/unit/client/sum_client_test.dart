@@ -72,7 +72,8 @@ void main() {
   }
 
   /// Assembles a SUMUP_READ inner read-buffer: `errs` (one u32 per item) then
-  /// the concatenated `blocks` (a failed item contributes an empty block).
+  /// the concatenated `blocks`. Fixed-slot convention: every item's block is
+  /// its full requested length, failed items included (undefined content).
   Uint8List sumReadInner(List<int> errs, List<Uint8List> blocks) {
     final headerLen = errs.length * 4;
     final dataLen = blocks.fold<int>(0, (a, b) => a + b.length);
@@ -191,13 +192,14 @@ void main() {
       final future = client.sumRead(items);
       await pumpEventQueue();
 
-      // item[1] fails (0x0703): it contributes ZERO data bytes; items 0 and 2
-      // still land at the correct offsets.
+      // item[1] fails (0x0703): its 4-byte slot is still present (fixed-slot
+      // convention) with undefined content; items 0 and 2 land at the correct
+      // offsets and item 1's dead-slot bytes are never surfaced.
       final inner = sumReadInner(
         [0, 0x0703, 0],
         [
           Uint8List.fromList([0xAA, 0xAA, 0xAA, 0xAA]),
-          Uint8List(0),
+          Uint8List.fromList([0xDE, 0xAD, 0xDE, 0xAD]),
           Uint8List.fromList([0xCC, 0xCC, 0xCC, 0xCC]),
         ],
       );

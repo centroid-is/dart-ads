@@ -122,9 +122,19 @@ class AmsRouter {
   final Map<AmsNetId, _Route> _routes = <AmsNetId, _Route>{};
 
   /// Live connections dialed by [connect], keyed by target NetId (one per
-  /// NetId; a second [connect] to the same NetId replaces the entry while the
-  /// older connection stays owned until it closes).
+  /// NetId; a second [connect] to the same NetId replaces the entry and closes
+  /// the displaced connection — nothing else could ever close it, since
+  /// [getConnection]/[resolve] no longer return it).
   final Map<AmsNetId, AmsConnection> _connections = <AmsNetId, AmsConnection>{};
+
+  /// Source-port slots allocated by [connect] (as opposed to the public
+  /// [openPort]). The public [closePort] refuses these — freeing a slot out
+  /// from under a live connection would let the next [connect] hand out a
+  /// duplicate source AMS port (and later double-free it).
+  final Set<int> _connectOwnedPorts = <int>{};
+
+  /// Latched by [close]: a closed router is terminal and refuses new dials.
+  bool _closed = false;
 
   /// EVERY [connect]-created connection still alive — including ones displaced
   /// from [_connections] by a newer [connect] to the same NetId. [close] tears
@@ -152,16 +162,31 @@ class AmsRouter {
 
   /// Releases a previously [openPort]-ed local AMS [port].
   ///
-  /// Returns `0` on success, or `ADSERR_CLIENT_PORTNOTOPEN` (`0x0748`) if [port]
-  /// is out of the `[30000, 30128)` range OR the slot is not currently open
-  /// (C++ `ClosePort` parity).
+  /// Returns `0` on success, or `ADSERR_CLIENT_PORTNOTOPEN` (`0x0748`) if
+  /// [port] is out of the `[30000, 30128)` range, the slot is not currently
+  /// open (C++ `ClosePort` parity), or the slot belongs to a live [connect]-ed
+  /// connection (only its teardown may free it — freeing it here would hand
+  /// the same source AMS port to the next [connect]).
   int closePort(int port) {
     final index = port - portBase;
-    if (index < 0 || index >= numPortsMax || _ports[index] == 0) {
+    if (index < 0 ||
+        index >= numPortsMax ||
+        _ports[index] == 0 ||
+        _connectOwnedPorts.contains(port)) {
       return _adsErrClientPortNotOpen;
     }
     _ports[index] = 0;
     return 0;
+  }
+
+  /// Frees a [connect]-owned source-port slot: clears the ownership mark, then
+  /// releases the slot. The only legal free path for such slots.
+  void _freeConnectPort(int port) {
+    _connectOwnedPorts.remove(port);
+    final index = port - portBase;
+    if (index >= 0 && index < numPortsMax) {
+      _ports[index] = 0;
+    }
   }
 
   /// Maps target [netId] to the endpoint [host]:[port] (metadata only — the
@@ -312,6 +337,12 @@ class AmsRouter {
     int amsPort, {
     required TransportTarget mode,
   }) async {
+    if (_closed) {
+      throw StateError(
+        'AmsRouter is closed: close() is terminal — build a fresh AmsRouter '
+        'to dial again',
+      );
+    }
     // Endpoint + direct-mode flag from the sealed transport target. Exhaustive
     // over the two subtypes (adding a mode is a compile-time prompt here).
     final (String host, int endpointPort, bool direct) = switch (mode) {
@@ -369,6 +400,10 @@ class AmsRouter {
     if (sourcePort == 0) {
       throw AdsException.fromCode(_routerErrNoMoreQueues);
     }
+    // Mark the slot connect-owned so the public closePort() cannot free it out
+    // from under the connection (every exit path below frees it via
+    // _freeConnectPort).
+    _connectOwnedPorts.add(sourcePort);
 
     final source = AmsAddr(_localAddr, sourcePort);
 
@@ -420,7 +455,7 @@ class AmsRouter {
         _localAddr = AmsNetId.fromIpv4(localIp);
       }
     } on TimeoutException {
-      closePort(sourcePort);
+      _freeConnectPort(sourcePort);
       final failed = connection;
       if (failed != null) {
         unawaited(failed.close());
@@ -435,7 +470,7 @@ class AmsRouter {
         _connectTimeout,
       );
     } catch (_) {
-      closePort(sourcePort);
+      _freeConnectPort(sourcePort);
       final failed = connection;
       if (failed != null) {
         // Fire-and-forget: close() is idempotent and tears the transport down
@@ -451,10 +486,16 @@ class AmsRouter {
     // never exhaust the fixed 128-slot range (threat T-4-01 is about
     // REPORTING exhaustion; this prevents the guaranteed leak causing it).
     // Also cache the live connection so getConnection/resolve serve THIS
-    // dialed connection (one live entry per NetId; a newer connect replaces
-    // the cache entry while the older connection stays owned until it closes).
+    // dialed connection (one live entry per NetId). A connection displaced by
+    // this newer connect is closed here: getConnection/resolve no longer
+    // return it, so no caller could ever close it otherwise (its done hook
+    // frees its own slot).
     final live = connection; // promoted non-null: the guard always rethrows
     _owned.add(live);
+    final displaced = _connections[targetNetId];
+    if (displaced != null) {
+      unawaited(displaced.close());
+    }
     _connections[targetNetId] = live;
     unawaited(
       live.done.whenComplete(() => _release(live, targetNetId, sourcePort)),
@@ -486,7 +527,7 @@ class AmsRouter {
   /// live entry only if it is still THIS connection — a newer [connect] to the
   /// same [netId] must not be evicted by an older connection's teardown).
   void _release(AmsConnection connection, AmsNetId netId, int sourcePort) {
-    closePort(sourcePort);
+    _freeConnectPort(sourcePort);
     _owned.remove(connection);
     if (identical(_connections[netId], connection)) {
       _connections.remove(netId);
@@ -497,7 +538,11 @@ class AmsRouter {
   /// route table (fan-out reuses the Phase-2 [AmsConnection] disconnect
   /// semantics). Each connection's `done` hook frees its source-port slot, so
   /// a closed router leaves the full `[30000, 30128)` range available again.
+  ///
+  /// Terminal: a closed router refuses further [connect] calls with a
+  /// [StateError] — build a fresh [AmsRouter] instead. Idempotent.
   Future<void> close() async {
+    _closed = true;
     _routes.clear();
     final owned = List<AmsConnection>.of(_owned);
     await Future.wait(owned.map((c) => c.close()));

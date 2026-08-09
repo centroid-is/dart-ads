@@ -48,29 +48,52 @@ import 'exceptions.dart';
 /// bound. After a [MalformedFrameException] the byte stream is corrupt by
 /// definition — the caller should discard the assembler along with its
 /// connection.
+///
+/// ## Amortized buffering (small-chunk DoS mitigation)
+///
+/// Chunk sizes are peer-controlled (TCP segmentation), so [add] must not
+/// reallocate the whole buffered remainder per call — that would be quadratic,
+/// and a peer dribbling a 4 MiB frame in 1-byte chunks could stall the isolate
+/// for minutes. Bytes land in a capacity-doubling backing buffer behind a read
+/// cursor: each byte is copied O(1) amortized times, and the backing store is
+/// compacted/reset only when frames are consumed.
 class FrameAssembler {
   /// Creates a frame assembler with an optional [maxFrameBytes] guard.
   ///
   /// [maxFrameBytes] is the largest permitted value of a frame's AMS/TCP
   /// `length` field (the bytes following the 6-byte wrapper). It defaults to
-  /// 4 MiB per the locked protocol decision and must be positive.
-  FrameAssembler({this.maxFrameBytes = 4 * 1024 * 1024})
-      : assert(maxFrameBytes > 0, 'maxFrameBytes must be positive');
+  /// 4 MiB per the locked protocol decision; a non-positive value throws
+  /// [ArgumentError] (a real throw, not an assert — a zero guard would
+  /// silently reject every frame in release builds).
+  FrameAssembler({this.maxFrameBytes = 4 * 1024 * 1024}) {
+    if (maxFrameBytes <= 0) {
+      throw ArgumentError.value(
+          maxFrameBytes, 'maxFrameBytes', 'must be positive');
+    }
+  }
 
   /// The largest permitted AMS/TCP `length` field, in bytes. A frame whose
   /// length exceeds this is rejected before allocation.
   final int maxFrameBytes;
 
-  /// Accumulated bytes received so far that have not yet been emitted as part
-  /// of a complete frame. Always holds only the unparsed remainder.
+  /// Keep-capacity ceiling: once fully drained, a backing buffer larger than
+  /// this is released rather than retained (so one 4 MiB frame doesn't pin
+  /// 4 MiB for the connection's lifetime).
+  static const int _retainCapacity = 64 * 1024;
+
+  /// The growable backing store. Valid bytes live in `[_start, _end)`; the
+  /// space before `_start` is already-consumed frames awaiting compaction and
+  /// the space after `_end` is free tail capacity.
   Uint8List _buffer = Uint8List(0);
+  int _start = 0;
+  int _end = 0;
 
   /// Whether any buffered bytes are currently retained (a partial frame is
   /// awaiting the rest of its bytes).
-  bool get hasBufferedBytes => _buffer.isNotEmpty;
+  bool get hasBufferedBytes => _end > _start;
 
   /// The number of buffered bytes currently awaiting completion.
-  int get bufferedLength => _buffer.length;
+  int get bufferedLength => _end - _start;
 
   /// Appends [chunk] to the internal buffer, then emits every complete frame
   /// now available.
@@ -88,13 +111,12 @@ class FrameAssembler {
   /// poisoned remainder is dropped from the buffer when the exception is
   /// thrown; the caller should discard the assembler (the stream is corrupt).
   List<Uint8List> add(Uint8List chunk) {
-    _buffer = _concat(_buffer, chunk);
+    _append(chunk);
 
     final frames = <Uint8List>[];
-    var offset = 0;
 
     while (true) {
-      final available = _buffer.length - offset;
+      final available = _end - _start;
 
       // Need the whole 6-byte wrapper before we can read the length field.
       if (available < AmsTcpHeader.byteLength) break;
@@ -102,7 +124,7 @@ class FrameAssembler {
       // Read the AMS/TCP length u32 directly from the buffer. No frame buffer
       // is allocated at this point, so the guard below runs before allocation.
       final length =
-          ByteData.sublistView(_buffer).getUint32(offset + 2, Endian.little);
+          ByteData.sublistView(_buffer).getUint32(_start + 2, Endian.little);
 
       // Length-field guard. Too big (DoS mitigation): reject a hostile
       // length BEFORE allocating a frame buffer of that size. Too small:
@@ -113,14 +135,14 @@ class FrameAssembler {
         // Commit consumed state before failing so no completed frame is lost:
         // if this call already parsed frames, return them now — the poison
         // stays at the buffer front and the next add() throws deterministically
-        // at offset 0. When the poison IS at the front, drop the buffered
-        // remainder (it can never drain) and throw, so repeated add() calls on
-        // a poisoned assembler cannot grow the buffer without bound.
+        // there. When the poison IS at the front, drop the buffered remainder
+        // (it can never drain) and throw, so repeated add() calls on a
+        // poisoned assembler cannot grow the buffer without bound.
         if (frames.isNotEmpty) {
-          _buffer = _buffer.sublist(offset);
           return frames;
         }
         _buffer = Uint8List(0);
+        _start = _end = 0;
         throw MalformedFrameException(
           'AMS/TCP frame length $length outside valid range '
           '[${AmsHeader.byteLength}, $maxFrameBytes]',
@@ -137,30 +159,49 @@ class FrameAssembler {
 
       // Slice out exactly one complete frame as an independent copy so the
       // caller owns it and it does not alias future buffer state.
-      frames.add(
-          Uint8List.sublistView(_buffer, offset, offset + total).sublist(0));
-      offset += total;
+      frames.add(_buffer.sublist(_start, _start + total));
+      _start += total;
     }
 
-    // Retain only the unparsed remainder, releasing the consumed prefix.
-    if (offset > 0) {
-      _buffer =
-          offset == _buffer.length ? Uint8List(0) : _buffer.sublist(offset);
+    // Fully drained: rewind the cursors so the capacity is reusable, and
+    // release an oversized backing store rather than pinning it forever.
+    if (_start == _end) {
+      _start = _end = 0;
+      if (_buffer.length > _retainCapacity) {
+        _buffer = Uint8List(0);
+      }
     }
 
     return frames;
   }
 
-  /// Concatenates two byte buffers into a freshly-owned [Uint8List].
-  ///
-  /// The result never aliases [b] (the caller's chunk), so a caller is free to
-  /// reuse or mutate the buffer it passed to [add] afterwards.
-  static Uint8List _concat(Uint8List a, Uint8List b) {
-    if (a.isEmpty) return Uint8List.fromList(b);
-    if (b.isEmpty) return a;
-    final out = Uint8List(a.length + b.length);
-    out.setRange(0, a.length, a);
-    out.setRange(a.length, out.length, b);
-    return out;
+  /// Copies [chunk] into the backing store's free tail, compacting the live
+  /// region to the front (reclaiming consumed-frame space) and/or doubling the
+  /// capacity first when the tail is too small. Never aliases [chunk], so a
+  /// caller is free to reuse the buffer it passed to [add] afterwards. Each
+  /// buffered byte is moved O(1) amortized times.
+  void _append(Uint8List chunk) {
+    if (chunk.isEmpty) return;
+    final live = _end - _start;
+    final needed = live + chunk.length;
+    if (_buffer.length - _end < chunk.length) {
+      if (_buffer.length >= needed && _start > 0) {
+        // Enough total capacity — compact the live region to the front.
+        // Typed-data setRange is overlap-safe (memmove semantics).
+        _buffer.setRange(0, live, _buffer, _start);
+      } else {
+        var capacity = _buffer.isEmpty ? 1024 : _buffer.length;
+        while (capacity < needed) {
+          capacity *= 2;
+        }
+        final grown = Uint8List(capacity);
+        grown.setRange(0, live, _buffer, _start);
+        _buffer = grown;
+      }
+      _start = 0;
+      _end = live;
+    }
+    _buffer.setRange(_end, _end + chunk.length, chunk);
+    _end += chunk.length;
   }
 }

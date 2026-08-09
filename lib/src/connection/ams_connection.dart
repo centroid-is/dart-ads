@@ -401,11 +401,26 @@ class AmsConnection {
     // every other live subscription. A truly corrupt byte STREAM still poisons
     // the assembler upstream and closes; only per-frame notification parse
     // failures are contained here.
+    // The ADS payload is bounded by the AMS header's own dataLength (C++
+    // parity: AmsConnection reads exactly aoeHeader.length() bytes) — trailing
+    // wrapper bytes beyond dataLength are ignored, and a dataLength CLAIMING
+    // more than the wrapper delivered is a lying header.
+    const headersLength = AmsTcpHeader.byteLength + AmsHeader.byteLength;
+    final availablePayload = frame.length - headersLength;
+    final lyingDataLength = header.dataLength > availablePayload;
+
     if (header.commandId == AdsCommandId.deviceNotification) {
       notificationFrames++;
+      if (lyingDataLength) {
+        // Contained like every other per-frame notification parse failure
+        // (threat T-5-02): counted, never rethrown.
+        droppedNotifications++;
+        return;
+      }
       final notificationPayload = Uint8List.sublistView(
         frame,
-        AmsTcpHeader.byteLength + AmsHeader.byteLength,
+        headersLength,
+        headersLength + header.dataLength,
       );
       try {
         for (final n in parseNotificationStream(notificationPayload)) {
@@ -440,11 +455,27 @@ class AmsConnection {
       return;
     }
 
+    if (lyingDataLength) {
+      // The header claims more payload than the wrapper delivered: fail THIS
+      // request with a typed framing error rather than handing the decoder a
+      // payload the header itself disowns.
+      droppedResponses++;
+      pending.completer.completeError(
+        MalformedFrameException(
+          'AMS header dataLength ${header.dataLength} exceeds the '
+          '$availablePayload payload bytes the AMS/TCP wrapper delivered',
+          length: header.dataLength,
+        ),
+      );
+      return;
+    }
+
     // Surface the raw AMS-header errorCode alongside the payload; the client
     // (not this transport core) maps it to an AdsException.
     final responsePayload = Uint8List.sublistView(
       frame,
-      AmsTcpHeader.byteLength + AmsHeader.byteLength,
+      headersLength,
+      headersLength + header.dataLength,
     );
 
     // Synchronous response hook runs BEFORE completion: addNotification uses it

@@ -22,8 +22,9 @@
 /// this library. No forced typing is ever applied to raw buffers.
 ///
 /// Pure: imports only `dart:typed_data` and `dart:convert` (Latin-1 for STRING).
-/// This library is intentionally NOT re-exported by the package barrel — barrel
-/// wiring belongs to Plan 05.
+/// The encode*/decode* functions are re-exported by the package barrel so
+/// consumers can decode notification/raw-read bytes and encode raw-write
+/// buffers without reimplementing the wire formats.
 library;
 
 import 'dart:convert';

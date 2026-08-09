@@ -66,6 +66,36 @@ export 'src/protocol/notifications.dart'
 export 'src/protocol/sum_commands.dart'
     show SumReadRequest, SumWriteRequest, SumReadWriteRequest, SumResult;
 
+/// The IEC-61131 scalar/string value codec. Consumers need it to decode the
+/// raw bytes the library hands back outside the typed `*ByName` helpers —
+/// `AdsNotification.data`, `read`/`readByHandle` buffers, and `SumResult`
+/// values — and to encode buffers for the raw write paths, without reaching
+/// into `src/` or reimplementing the wire formats.
+export 'src/protocol/value_codec.dart'
+    show
+        encodeBool,
+        decodeBool,
+        encodeByte,
+        decodeByte,
+        encodeSint,
+        decodeSint,
+        encodeWord,
+        decodeWord,
+        encodeInt,
+        decodeInt,
+        encodeDword,
+        decodeDword,
+        encodeDint,
+        decodeDint,
+        encodeReal,
+        decodeReal,
+        encodeLreal,
+        decodeLreal,
+        encodeString,
+        decodeString,
+        encodeWString,
+        decodeWString;
+
 /// The streaming AMS/TCP frame reassembler.
 export 'src/protocol/frame_assembler.dart' show FrameAssembler;
 
@@ -124,9 +154,9 @@ export 'src/client/ads_types.dart' show AdsStateInfo, DeviceInfo;
 /// The RAII-style [AdsHandle] helper: a session-scoped wrapper that resolves a
 /// symbol handle, delegates typed/raw read/write to its [AdsClient], and
 /// auto-releases on `close()` (invalidating itself on a `0x710`/`0x711`
-/// stale-handle error). The raw parser [parseSymbolBlob] and the codec
-/// functions stay package-private — only the [AdsSymbolInfo] value type is
-/// exported, as the result of `AdsClient.browseSymbols`.
+/// stale-handle error). The raw parser [parseSymbolBlob] stays
+/// package-private — only the [AdsSymbolInfo] value type is exported, as the
+/// result of `AdsClient.browseSymbols`.
 export 'src/client/ads_handle.dart' show AdsHandle;
 export 'src/protocol/symbols.dart' show AdsSymbolInfo;
 

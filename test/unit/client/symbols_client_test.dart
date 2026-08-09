@@ -389,9 +389,11 @@ void main() {
       await expectLater(future, throwsA(isA<MalformedFrameException>()));
     });
 
-    test('short STRING reply decodes without RangeError (CR-01)', () async {
-      // STRING has no fixed decode width: decodeString stops at the first NUL
-      // (or buffer end), so a short device reply must decode, not crash.
+    test('short STRING reply throws MalformedFrameException (CR-01)', () async {
+      // The device must return the full declared buffer (the string CONTENT
+      // inside it may be shorter). A buffer shorter than the declared size is
+      // a malformed reply — same contract as every fixed-size typed read, and
+      // never a RangeError crash.
       final (client, fake) = await newClient();
       final future = client.readStringByName('MAIN.text', 81);
       await pumpEventQueue();
@@ -399,6 +401,21 @@ void main() {
       await pumpEventQueue();
       reply(fake, AdsCommandId.read,
           readPayload(data: Uint8List.fromList([0x61, 0x62, 0x00]))); // "ab\0"
+      await pumpEventQueue();
+      reply(fake, AdsCommandId.write, writePayload()); // release still happens
+      await expectLater(future, throwsA(isA<MalformedFrameException>()));
+    });
+
+    test('full-size STRING buffer with short content decodes (CR-01)', () async {
+      final (client, fake) = await newClient();
+      final future = client.readStringByName('MAIN.text', 81);
+      await pumpEventQueue();
+      reply(fake, AdsCommandId.readWrite, readPayload(data: u32le(0x7A)));
+      await pumpEventQueue();
+      final buf = Uint8List(81); // NUL-padded full buffer, content "ab"
+      buf[0] = 0x61;
+      buf[1] = 0x62;
+      reply(fake, AdsCommandId.read, readPayload(data: buf));
       await pumpEventQueue();
       reply(fake, AdsCommandId.write, writePayload()); // release
       expect(await future, 'ab');

@@ -6,6 +6,7 @@ library;
 
 import 'dart:typed_data';
 
+import 'exceptions.dart';
 import 'range_check.dart';
 
 /// The 6-byte AMS/TCP wrapper that prefixes every AMS frame on the wire.
@@ -45,10 +46,22 @@ class AmsTcpHeader {
 
   /// Decodes an [AmsTcpHeader] from [bd] starting at [offset].
   ///
-  /// Reads the `length` u32 at `offset + 2`; the reserved u16 at `offset` is
-  /// ignored on decode.
-  factory AmsTcpHeader.decode(ByteData bd, [int offset = 0]) =>
-      AmsTcpHeader(length: bd.getUint32(offset + 2, Endian.little));
+  /// Reads the `length` u32 at `offset + 2`; the reserved u16 at [offset] is
+  /// ignored on decode. Throws [MalformedFrameException] when fewer than
+  /// [byteLength] bytes remain after [offset] — a typed error, never a raw
+  /// [RangeError] (this factory is public API; `AmsHeader.decode` guards the
+  /// same way).
+  factory AmsTcpHeader.decode(ByteData bd, [int offset = 0]) {
+    if (offset < 0 || bd.lengthInBytes - offset < byteLength) {
+      throw MalformedFrameException(
+        'AmsTcpHeader requires $byteLength bytes at offset $offset, '
+        'buffer has ${bd.lengthInBytes}',
+        length: bd.lengthInBytes,
+        offset: offset,
+      );
+    }
+    return AmsTcpHeader(length: bd.getUint32(offset + 2, Endian.little));
+  }
 
   @override
   bool operator ==(Object other) =>

@@ -349,8 +349,17 @@ Uint8List encodeReadWriteRequest({
 // ---------------------------------------------------------------------------
 
 /// Decodes a ReadDeviceInfo (0x01) response payload (24 bytes).
+///
+/// Error-first tolerance (C++ `AmsConnection` parity): a device may answer an
+/// errored command with ONLY the 4-byte `result` word — that must surface as
+/// the device's error, not as a framing exception that destroys the
+/// diagnostic. The struct fields are zeroed in that case.
 ReadDeviceInfoResponse decodeReadDeviceInfoResponse(Uint8List payload) {
-  _require(payload, 24, 'ReadDeviceInfo response');
+  final shortError = _shortErrorResult(payload, 24, 'ReadDeviceInfo response');
+  if (shortError != null) {
+    return ReadDeviceInfoResponse(
+        result: shortError, version: 0, revision: 0, build: 0, name: '');
+  }
   final bd = ByteData.sublistView(payload);
   return ReadDeviceInfoResponse(
     result: bd.getUint32(0, Endian.little),
@@ -377,8 +386,13 @@ WriteResponse decodeWriteResponse(Uint8List payload) {
 }
 
 /// Decodes a ReadState (0x04) response payload (8 bytes).
+///
+/// Error-first tolerance: see [decodeReadDeviceInfoResponse].
 ReadStateResponse decodeReadStateResponse(Uint8List payload) {
-  _require(payload, 8, 'ReadState response');
+  final shortError = _shortErrorResult(payload, 8, 'ReadState response');
+  if (shortError != null) {
+    return ReadStateResponse(result: shortError, adsState: 0, deviceState: 0);
+  }
   final bd = ByteData.sublistView(payload);
   return ReadStateResponse(
     result: bd.getUint32(0, Endian.little),
@@ -452,13 +466,25 @@ Uint8List _frame({
 
 /// Decodes the `result u32 + readLength u32 + data[readLength]` shape shared by
 /// the Read and ReadWrite responses, validating `readLength` before slicing.
+///
+/// Result-before-length (C++ `AmsConnection` parity, threat T-3-02): the
+/// device's `result` word is read FIRST, so an errored command answered with a
+/// short payload (result word only) or an inconsistent declared length still
+/// surfaces the device's own error code instead of a framing exception. Only
+/// a SUCCESS response is held to the strict `readLength <= available` rule.
 (int, Uint8List) _decodeResultAndData(Uint8List payload, String what) {
-  _require(payload, 8, what);
+  final shortError = _shortErrorResult(payload, 8, what);
+  if (shortError != null) return (shortError, _empty);
   final bd = ByteData.sublistView(payload);
   final result = bd.getUint32(0, Endian.little);
   final readLength = bd.getUint32(4, Endian.little);
   final available = payload.length - 8;
   if (readLength > available) {
+    if (result != 0) {
+      // Errored response with an inconsistent length: the error code is the
+      // diagnostic that matters; there is no trustworthy data to slice.
+      return (result, _empty);
+    }
     throw MalformedFrameException(
       '$what declares readLength $readLength but only $available data bytes '
       'are present',
@@ -471,6 +497,29 @@ Uint8List _frame({
   return (result, data);
 }
 
+/// The error-first short-payload tolerance shared by the response decoders.
+///
+/// Returns the non-zero `result` word when [payload] is shorter than the full
+/// [min]-byte response struct but still carries at least the 4-byte result —
+/// the C++ reference reads only the bytes present and reports the result, so
+/// an errored command's diagnostic must survive a short reply. Returns `null`
+/// when [payload] is full-length (decode normally). A short payload with a
+/// ZERO result is contradictory (success but missing fields) and throws, as
+/// does one under 4 bytes.
+int? _shortErrorResult(Uint8List payload, int min, String what) {
+  if (payload.length >= min) return null;
+  _require(payload, 4, what);
+  final result = ByteData.sublistView(payload).getUint32(0, Endian.little);
+  if (result == 0) {
+    throw MalformedFrameException(
+      '$what requires at least $min bytes, got ${payload.length} '
+      '(short payload with a success result)',
+      length: payload.length,
+    );
+  }
+  return result;
+}
+
 /// Throws [MalformedFrameException] if [payload] is shorter than [min] bytes.
 void _require(Uint8List payload, int min, String what) {
   if (payload.length < min) {
@@ -481,8 +530,11 @@ void _require(Uint8List payload, int min, String what) {
   }
 }
 
-/// Reads a NUL-terminated ASCII string from [bytes] spanning `[start, start +
-/// maxLength)`. Stops at the first NUL; trailing padding is dropped.
+/// Reads a NUL-terminated Latin-1 string from [bytes] spanning `[start, start +
+/// maxLength)`. Stops at the first NUL; trailing padding is dropped. Latin-1
+/// (not ASCII) to match `symbols.dart`'s explicit `latin1.decode` — bytes
+/// `0x80..0xFF` map to `U+0080..U+00FF`, exactly what
+/// `String.fromCharCodes` does for a byte list.
 String _cString(Uint8List bytes, int start, int maxLength) {
   var end = start;
   final limit = start + maxLength;

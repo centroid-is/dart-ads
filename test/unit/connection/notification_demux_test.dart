@@ -650,12 +650,16 @@ void main() {
 
       final rx = await subscribe(conn, fake, 0x11);
 
-      // Malformed stream: length field lies (claims 100 bytes of body but the
-      // payload is only 8), so parseNotificationStream throws. The 0x08 branch
+      // Malformed stream: stamps=1 but no stamp header bytes follow, so
+      // parseNotificationStream throws (stamp header overrun). The 0x08 branch
       // MUST contain that throw locally — never let it reach the connect()
       // listener's MalformedFrameException catch, which would _failClose.
+      // (The leading cbLength field itself is ignored per C++ parity, so a
+      // lying LENGTH alone is no longer hostile — a lying STRUCTURE is.)
       final hostile = Uint8List(8);
-      ByteData.sublistView(hostile).setUint32(0, 100, Endian.little);
+      ByteData.sublistView(hostile)
+        ..setUint32(0, 100, Endian.little) // cbLength: ignored
+        ..setUint32(4, 1, Endian.little); // stamps=1, but zero stamp bytes
       fake.feed(notifFrame(hostile));
       await pump();
 

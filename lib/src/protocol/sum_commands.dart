@@ -14,15 +14,17 @@
 /// The decoders take the *inner* read-buffer ([ReadWriteResponse.data] after the
 /// outer decode) and reconstruct per-item results as `List<SumResult<T>>`.
 ///
-/// ## Frozen convention: a failed item contributes ZERO data bytes
+/// ## Data alignment: fixed slots for READ, returned lengths for READWRITE
 ///
-/// For SUMUP_READ and SUMUP_READWRITE, a per-item error (non-zero result word)
-/// means that item emits **0 data bytes** — the data cursor advances by `0` for
-/// a failed item, not by its requested length. Every *other* item's data
-/// therefore still lands at the correct offset (the SUM-04 alignment rule). This
-/// 0-byte-on-failure convention is OUR contract: it is frozen by the mock server
-/// and the golden fixtures, not observed from a real PLC. No C++ AdsLibTest sum
-/// scenario exists to cross-validate it — FLAGGED for the Phase 9 parity audit.
+/// SUMUP_READ (0xF080) replies are `{N × u32 results}{data}` with NO per-item
+/// length — so each item's data block is a FIXED SLOT of its requested
+/// `length_i`, present even when that item failed (a failed item's slot bytes
+/// are undefined and are skipped). The wire format forces this: Beckhoff
+/// defines a separate SUMUP_READEX2 (`0xF084`) whose reply DOES carry per-item
+/// returned lengths precisely because the plain READ reply cannot express a
+/// variable-length block (`AdsDef.h`). SUMUP_READWRITE (0xF082) replies carry
+/// `(result, returnedLength)` per item, so its blocks are sliced by the
+/// RETURNED length — a failed item returns length `0` there.
 ///
 /// Pure: imports only `dart:typed_data` plus the local, pure protocol types
 /// ([checkUint], [MalformedFrameException], [AdsException]). No `dart:async` /
@@ -258,12 +260,16 @@ final class SumResult<T> {
 /// The READ response carries NO per-item length, so [items] supplies the
 /// requested `length_i` used to slice each block.
 ///
-/// Frozen 0-byte-on-failure convention (see the library doc-comment): a failed
-/// item (`err != 0`) yields an EMPTY value and advances the data cursor by `0`;
-/// a successful item advances the cursor by its requested `length_i`. This keeps
-/// every other item's data at the correct offset (the SUM-04 alignment rule).
-/// This convention is frozen by the golden fixtures — FLAGGED for the Phase 9
-/// parity audit (no C++ AdsLibTest sum scenario cross-validates it).
+/// FIXED-SLOT convention: every item — failed or not — occupies its full
+/// requested `length_i` slot in the data region, so the cursor advances by
+/// `length_i` unconditionally. A failed item (`err != 0`) yields an EMPTY
+/// value (its slot's bytes are undefined and are skipped, never surfaced).
+/// This is forced by the wire format itself: unlike SUMUP_READEX2 (`0xF084`),
+/// whose reply carries a per-item returned length, the plain SUMUP_READ reply
+/// is only `{results}{data}` — with no per-item length, fixed slots are the
+/// only way the blocks can be sliced (`AdsDef.h` documents both layouts).
+/// Anything else would silently shift every post-failure item onto the wrong
+/// bytes against a real TwinCAT device (the SUM-04 alignment rule).
 ///
 /// Bounds-checks `cursor + length_i <= data.length` before every slice, throwing
 /// [MalformedFrameException] on an over-run before reading (T-6-01).
@@ -278,17 +284,15 @@ List<SumResult<Uint8List>> decodeSumReadResponse(
   var cursor = n * 4;
   for (var i = 0; i < n; i++) {
     final err = bd.getUint32(i * 4, Endian.little);
-    if (err != 0) {
-      results.add(SumResult<Uint8List>(errorCode: err, value: _emptyBytes));
-      continue; // failed item: 0 data bytes, cursor unchanged.
-    }
     final len = items[i].length;
     _requireBlock(data, cursor, len, 'SUMUP_READ response', i);
     results.add(SumResult<Uint8List>(
-      errorCode: 0,
-      value: Uint8List.fromList(data.sublist(cursor, cursor + len)),
+      errorCode: err,
+      value: err != 0
+          ? _emptyBytes // failed: the slot's bytes are undefined — skip them.
+          : Uint8List.fromList(data.sublist(cursor, cursor + len)),
     ));
-    cursor += len;
+    cursor += len; // fixed slot: present even for a failed item.
   }
   return results;
 }

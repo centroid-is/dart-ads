@@ -456,7 +456,8 @@ void main() {
 
       final results = decodeSumReadResponse(rw.data, readItems);
       expect(results, hasLength(3));
-      // item[1] failed (err 0x703) and carries zero data bytes (SUM-04).
+      // item[1] failed (err 0x703): its fixed slot is skipped and never
+      // surfaced — the result value is empty (SUM-04).
       expect(results[1].errorCode, equals(0x703));
       expect(results[1].isSuccess, isFalse);
       expect(results[1].value, isEmpty);

@@ -112,7 +112,15 @@ const int _filetimeEpochOffset = 116444736000000000;
 /// microsecond-precision, so the sub-microsecond 100ns digit is **truncated**
 /// (`~/ 10`). Round-tripping is lossless only when the FILETIME is a whole
 /// number of microseconds (a multiple of 10).
+///
+/// A negative [filetime] — which is how a wire u64 `>= 2^63` surfaces through
+/// the VM's signed `getUint64` — is rejected with [ArgumentError] rather than
+/// silently decoding to a pre-1601 timestamp (unreachable before year 30828).
 DateTime filetimeToDateTime(int filetime) {
+  if (filetime < 0) {
+    throw ArgumentError.value(
+        filetime, 'filetime', 'must be a non-negative FILETIME (u64 < 2^63)');
+  }
   final micros = (filetime - _filetimeEpochOffset) ~/ 10;
   return DateTime.fromMicrosecondsSinceEpoch(micros, isUtc: true);
 }
@@ -120,8 +128,17 @@ DateTime filetimeToDateTime(int filetime) {
 /// Converts a [DateTime] to a FILETIME (100ns ticks since 1601-01-01 UTC).
 ///
 /// The result is always a multiple of 10 (microsecond granularity × 10).
-int dateTimeToFiletime(DateTime dt) =>
-    dt.toUtc().microsecondsSinceEpoch * 10 + _filetimeEpochOffset;
+/// A [dt] so far in the future that the tick count overflows int64 (past
+/// ~year 30828) is rejected with [ArgumentError] instead of wrapping silently.
+int dateTimeToFiletime(DateTime dt) {
+  final micros = dt.toUtc().microsecondsSinceEpoch;
+  const maxMicros = (0x7FFFFFFFFFFFFFFF - _filetimeEpochOffset) ~/ 10;
+  if (micros < 0 || micros > maxMicros) {
+    throw ArgumentError.value(
+        dt, 'dt', 'outside the FILETIME range (1970..~30828)');
+  }
+  return micros * 10 + _filetimeEpochOffset;
+}
 
 // ---------------------------------------------------------------------------
 // Payload builders
@@ -146,7 +163,7 @@ Uint8List buildAddNotificationPayload({
   required int maxDelay100ns,
   required int cycleTime100ns,
 }) {
-  final payload = Uint8List(40); // 24 fields + 16 reserved
+  final payload = Uint8List(40); // 24 bytes of fields + 16 reserved
   final bd = ByteData.sublistView(payload);
   bd.setUint32(0, checkUint(indexGroup, 32, 'indexGroup'), Endian.little);
   bd.setUint32(4, checkUint(indexOffset, 32, 'indexOffset'), Endian.little);
@@ -235,13 +252,13 @@ List<AdsNotification> parseNotificationStream(Uint8List payload) {
     );
   }
   final bd = ByteData.sublistView(payload);
-  final length = bd.getUint32(0, Endian.little);
-  if (length + 4 != payload.length) {
-    throw MalformedFrameException(
-      'notification length $length + 4 != payload ${payload.length}',
-      length: length,
-    );
-  }
+  // The leading cbLength u32 is read and DISCARDED, exactly like the C++
+  // reference (`NotificationDispatcher.cpp` reads it into a local and
+  // `(void)`s it): its semantics are ambiguous in the wild (some stacks count
+  // the field itself, some don't), and hard-validating it against one
+  // convention would silently drop EVERY notification from a stack using the
+  // other. Safety never depended on it — every stamp/sample field below is
+  // individually bounds-checked against the actual buffer.
   final stamps = bd.getUint32(4, Endian.little);
   final out = <AdsNotification>[];
   var off = 8;
@@ -249,7 +266,14 @@ List<AdsNotification> parseNotificationStream(Uint8List payload) {
     if (off + 12 > payload.length) {
       throw MalformedFrameException('stamp header overrun', offset: off);
     }
-    final timestamp = filetimeToDateTime(bd.getUint64(off, Endian.little));
+    final filetime = bd.getUint64(off, Endian.little);
+    if (filetime < 0) {
+      // A wire u64 >= 2^63 surfaces negative through the VM's signed int —
+      // no real FILETIME reaches that (year 30828+), so it is a hostile or
+      // corrupt frame, kept in the malformed family (T-5-03).
+      throw MalformedFrameException('stamp FILETIME out of range', offset: off);
+    }
+    final timestamp = filetimeToDateTime(filetime);
     final sampleCount = bd.getUint32(off + 8, Endian.little);
     off += 12;
     for (var i = 0; i < sampleCount; i++) {

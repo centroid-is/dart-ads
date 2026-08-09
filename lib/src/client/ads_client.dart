@@ -415,20 +415,23 @@ class AdsClient {
       writeByName(name, codec.encodeLreal(value), timeout: timeout);
 
   /// Reads a STRING by [name] from a [size]-byte buffer (use the symbol's
-  /// declared `size`; STRING(80) reports 81).
+  /// declared `size`; STRING(80) reports 81). The device must return the full
+  /// [size]-byte buffer (the string CONTENT inside it may be shorter) — a
+  /// short buffer is a malformed reply, same as every other typed read.
   Future<String> readStringByName(String name, int size,
           {Duration? timeout}) async =>
-      codec.decodeString(await readByName(name, size, timeout: timeout));
+      codec.decodeString(await _readFixedByName(name, size, timeout));
 
   /// Writes a STRING by [name] into a [size]-byte buffer (NUL-padded).
   Future<void> writeStringByName(String name, String value, int size,
           {Duration? timeout}) =>
       writeByName(name, codec.encodeString(value, size), timeout: timeout);
 
-  /// Reads a WSTRING by [name] from a [size]-byte buffer.
+  /// Reads a WSTRING by [name] from a [size]-byte buffer. As with
+  /// [readStringByName], a reply shorter than [size] is a malformed frame.
   Future<String> readWStringByName(String name, int size,
           {Duration? timeout}) async =>
-      codec.decodeWString(await readByName(name, size, timeout: timeout));
+      codec.decodeWString(await _readFixedByName(name, size, timeout));
 
   /// Writes a WSTRING by [name] into a [size]-byte buffer.
   Future<void> writeWStringByName(String name, String value, int size,
@@ -634,9 +637,12 @@ class AdsClient {
           }
           handle = acquired;
         } catch (e, st) {
-          // Surface the Add failure to the listener rather than leaking a handle.
+          // Surface the Add failure to the listener rather than leaking a
+          // handle, then close: a subscription that never acquired a handle is
+          // dead, and the listener's onDone/cleanup must still run.
           if (!controller.isClosed) {
             controller.addError(e, st);
+            await controller.close();
           }
         }
       },

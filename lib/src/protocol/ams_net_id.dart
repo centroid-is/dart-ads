@@ -198,6 +198,15 @@ class AmsAddr implements Comparable<AmsAddr> {
   /// True if `this` sorts strictly before [other] (see [compareTo]).
   bool operator <(AmsAddr other) => compareTo(other) < 0;
 
+  /// True if `this` sorts before or equal to [other] (see [compareTo]).
+  bool operator <=(AmsAddr other) => compareTo(other) <= 0;
+
+  /// True if `this` sorts strictly after [other] (see [compareTo]).
+  bool operator >(AmsAddr other) => compareTo(other) > 0;
+
+  /// True if `this` sorts after or equal to [other] (see [compareTo]).
+  bool operator >=(AmsAddr other) => compareTo(other) >= 0;
+
   @override
   String toString() => 'AmsAddr(${netId.dotted}:$port)';
 }

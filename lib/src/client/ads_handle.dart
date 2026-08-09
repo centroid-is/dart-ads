@@ -21,6 +21,7 @@ library;
 
 import 'dart:typed_data';
 
+import '../connection/exceptions.dart';
 import '../protocol/ads_error.dart';
 import 'ads_client.dart';
 
@@ -85,12 +86,15 @@ class AdsHandle {
   /// on the wire (the device handle is already gone), it is simply marked
   /// closed.
   ///
-  /// The closed state latches only when the release actually succeeds (or when
-  /// a stale-handle error `0x710`/`0x711` proves the device handle no longer
-  /// exists, making a release meaningless). If the release fails for any other
-  /// reason (timeout, connection loss, device error) the exception propagates
-  /// and the handle stays closable — a retry [close] re-attempts the release
-  /// instead of silently leaking the device handle (T-7-01).
+  /// The closed state latches only when the release actually succeeds or when
+  /// nothing is left to release: a stale-handle error `0x710`/`0x711` proves
+  /// the device handle no longer exists, and a dead connection
+  /// ([AdsConnectionException]) means the device-side session — and every
+  /// handle in it — is already gone, so `try { ... } finally { handle.close() }`
+  /// must not throw from the `finally` and mask the original error. If the
+  /// release fails for any other reason (timeout, device error) the exception
+  /// propagates and the handle stays closable — a retry [close] re-attempts the
+  /// release instead of silently leaking the device handle (T-7-01).
   Future<void> close({Duration? timeout}) async {
     if (_closed || _closing) return;
     if (!_valid) {
@@ -110,6 +114,12 @@ class AdsHandle {
         return;
       }
       rethrow;
+    } on AdsConnectionException {
+      // Connection lost: the device-side session (and its handles) no longer
+      // exists, so there is nothing to release — latch closed instead of
+      // leaving the handle permanently un-closeable.
+      _valid = false;
+      _closed = true;
     } finally {
       _closing = false;
     }

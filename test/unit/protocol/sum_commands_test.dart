@@ -12,8 +12,9 @@ int _u32(Uint8List bytes, int offset) =>
     ByteData.sublistView(bytes).getUint32(offset, Endian.little);
 
 /// Builds a SUMUP_READ response inner-buffer from per-item (err, data) pairs,
-/// applying the frozen 0-byte-on-failure convention (a failed item emits no
-/// data). This mirrors what the mock/PLC produces.
+/// applying the fixed-slot convention: EVERY item's data slot is present at
+/// its full length, failed items included (their slot bytes are undefined on
+/// a real device; callers here pass explicit filler). Mirrors the mock/PLC.
 Uint8List _readResponse(List<(int err, List<int> data)> items) {
   final builder = BytesBuilder();
   final errRegion = ByteData(items.length * 4);
@@ -21,8 +22,8 @@ Uint8List _readResponse(List<(int err, List<int> data)> items) {
     errRegion.setUint32(i * 4, items[i].$1, Endian.little);
   }
   builder.add(errRegion.buffer.asUint8List());
-  for (final (err, data) in items) {
-    if (err == 0) builder.add(data);
+  for (final (_, data) in items) {
+    builder.add(data);
   }
   return builder.toBytes();
 }
@@ -146,10 +147,12 @@ void main() {
         const SumReadRequest(indexGroup: 2, indexOffset: 0, length: 4),
         const SumReadRequest(indexGroup: 3, indexOffset: 0, length: 3),
       ];
-      // Item 1 fails (0x0703) and contributes 0 data bytes.
+      // Item 1 fails (0x0703): its 4-byte slot is still PRESENT (fixed-slot
+      // convention) with undefined content — garbage here proves the decoder
+      // skips it rather than surfacing it.
       final resp = _readResponse([
         (0, [0x0A, 0x0B]),
-        (0x0703, [/* skipped */]),
+        (0x0703, [0xDE, 0xAD, 0xDE, 0xAD]),
         (0, [0x0C, 0x0D, 0x0E]),
       ]);
       final results = decodeSumReadResponse(resp, items);
@@ -157,7 +160,8 @@ void main() {
       expect(results[1].isSuccess, isFalse);
       expect(results[1].errorCode, 0x0703);
       expect(results[1].value, isEmpty);
-      // The load-bearing assertion: item 2 is NOT corrupted by item 1's absence.
+      // The load-bearing assertion: item 2 reads from AFTER item 1's dead
+      // slot, so it is not corrupted by item 1's failure.
       expect(results[2].value, [0x0C, 0x0D, 0x0E]);
     });
 
@@ -166,7 +170,9 @@ void main() {
         const SumReadRequest(indexGroup: 1, indexOffset: 0, length: 1),
       ];
       final results = decodeSumReadResponse(
-        _readResponse([(0x0703, [])]),
+        _readResponse([
+          (0x0703, [0x00])
+        ]),
         items,
       );
       expect(() => results[0].valueOrThrow, throwsA(isA<Exception>()));

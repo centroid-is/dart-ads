@@ -287,7 +287,13 @@ void main() {
       );
     });
 
-    test('throws when length + 4 != payload.length', () {
+    test('the leading cbLength field is ignored (C++ parity), so either '
+        'counting convention parses', () {
+      // The C++ NotificationDispatcher reads the leading length u32 and
+      // discards it — its counting convention varies across stacks, and
+      // hard-validating one convention would silently drop every notification
+      // from a stack using the other. Structural bounds checks below it keep
+      // hostile frames rejected.
       final payload = _buildStream([
         (
           ticks: ftA,
@@ -295,11 +301,11 @@ void main() {
             (handle: 1, data: [0x01]),
           ]
         ),
-      ], selfDescribing: false);
-      expect(
-        () => parseNotificationStream(payload),
-        throwsA(isA<MalformedFrameException>()),
-      );
+      ], selfDescribing: false); // length field off by the alternate convention
+      final parsed = parseNotificationStream(payload);
+      expect(parsed, hasLength(1));
+      expect(parsed.single.handle, 1);
+      expect(parsed.single.data, [0x01]);
     });
 
     test('throws on a stamp header that overruns the buffer', () {

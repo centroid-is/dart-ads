@@ -415,10 +415,12 @@ int main(int argc, char** argv)
     // Outer ReadWrite (0x09) to group 0xF080, indexOffset = N = 3 (item count).
     // Inner write-buffer = 3 x 12B item headers (ig,io,len). Item[1] targets the
     // per-item error sentinel kErrResultGroup with io=0x703 (ADSERR_DEVICE_
-    // INVALIDOFFSET) so its result word is non-zero and it emits 0 data bytes —
-    // freezing the mid-batch-failure alignment (06-RESEARCH A1).
+    // INVALIDOFFSET) so its result word is non-zero; its data slot is still
+    // present (fixed-slot convention — the READ reply carries no per-item
+    // length, so blocks can only be sliced by requested length; READEX2 0xF084
+    // is the variable-length variant). Freezes mid-batch-failure alignment.
     //   item0: ig 0x4020, io 0x10, len 4
-    //   item1: ig kErrResultGroup, io 0x703, len 2  (FAILS -> 0 data bytes)
+    //   item1: ig kErrResultGroup, io 0x703, len 2  (FAILS -> 2B zero slot)
     //   item2: ig 0x4020, io 0x20, len 8
     // req readLength = N*4 + Sum(len) = 12 + (4+2+8) = 26 (upper bound).
     {
@@ -439,26 +441,28 @@ int main(int argc, char** argv)
                  "[0x4020:0x20 len8]",
                  wrap(f, AoEHeader::READ_WRITE, false));
     }
-    // res: outer result 0, inner readLength = errRegion(3*4=12) + data(4+0+8=12)
-    //      = 24. errRegion: [0, 0x703, 0]; data: item0 4B then item2 8B (item1
-    //      failed -> contributes 0 bytes). This is the frozen mid-batch failure.
+    // res: outer result 0, inner readLength = errRegion(3*4=12) + data(4+2+8=14)
+    //      = 26. errRegion: [0, 0x703, 0]; data: fixed slots — item0 4B, item1
+    //      2B zero slot (failed; slot bytes undefined, zero-filled here), item2
+    //      8B. This is the frozen mid-batch failure.
     {
         std::vector<uint8_t> p;
         putU32(p, 0);          // outer ADS result = 0
-        putU32(p, 24);         // inner readLength = sumData.size()
+        putU32(p, 26);         // inner readLength = sumData.size()
         // error region (N x u32)
         putU32(p, 0);          // item0 err = 0
         putU32(p, 0x00000703u);// item1 err = its inner io (FAILED)
         putU32(p, 0);          // item2 err = 0
-        // data region (successful items only, at requested lengths)
+        // data region (FIXED slots at requested lengths, failed items included)
         p.push_back(0x11); p.push_back(0x22); p.push_back(0x33); p.push_back(0x44); // item0 4B
-        // item1: 0 data bytes (failed)
+        p.push_back(0x00); p.push_back(0x00); // item1 2B zero slot (failed)
         p.push_back(0xaa); p.push_back(0xbb); p.push_back(0xcc); p.push_back(0xdd);
         p.push_back(0xee); p.push_back(0xff); p.push_back(0x01); p.push_back(0x02); // item2 8B
         Frame f = payloadFrame(p);
         ok &= writeHex(dir, "sum_read_res",
-                 "SUMUP_READ res: result 0, readLength 24; errs [0,0x703,0]; "
-                 "data item0 11223344, item1 (failed, 0B), item2 aabbccddeeff0102",
+                 "SUMUP_READ res: result 0, readLength 26; errs [0,0x703,0]; "
+                 "data item0 11223344, item1 (failed, 2B zero slot), "
+                 "item2 aabbccddeeff0102",
                  wrap(f, AoEHeader::READ_WRITE, true));
     }
 

@@ -1203,17 +1203,21 @@ static int runServer(int fixedPort, TransmitMode mode, size_t fragmentN,
                                 }
                                 const bool magic = (ig == kErrResultGroup);
                                 if (group == 0xF080u) {
-                                    // READ: err word, then `a` bytes of data
-                                    // (0 bytes on a per-item failure).
+                                    // READ: err word, then a FIXED `a`-byte
+                                    // data slot — present even on a per-item
+                                    // failure (zero-filled), because the READ
+                                    // reply carries no per-item length and can
+                                    // only be sliced by fixed slots (READEX2
+                                    // 0xF084 is the variable-length variant).
                                     putU32(errRegion, magic ? io : 0u);
+                                    if (static_cast<uint64_t>(a) >
+                                            kMaxFrameBytes ||
+                                        total + a > kMaxFrameBytes) {
+                                        ok = false;
+                                        break; // oversized batch (T-6-02)
+                                    }
+                                    std::vector<uint8_t> d(a, 0);
                                     if (!magic) {
-                                        if (static_cast<uint64_t>(a) >
-                                                kMaxFrameBytes ||
-                                            total + a > kMaxFrameBytes) {
-                                            ok = false;
-                                            break; // oversized batch (T-6-02)
-                                        }
-                                        std::vector<uint8_t> d(a, 0);
                                         const auto it = store.find({ ig, io });
                                         if (it != store.end()) {
                                             const size_t ncopy = std::min(
@@ -1223,10 +1227,10 @@ static int runServer(int fixedPort, TransmitMode mode, size_t fragmentN,
                                                       it->second.begin() + ncopy,
                                                       d.begin());
                                         }
-                                        total += a;
-                                        dataRegion.insert(dataRegion.end(),
-                                                          d.begin(), d.end());
                                     }
+                                    total += a;
+                                    dataRegion.insert(dataRegion.end(),
+                                                      d.begin(), d.end());
                                 } else if (group == 0xF081u) {
                                     // WRITE: consume `a` write-payload bytes;
                                     // store the slice (write-back) on success.
