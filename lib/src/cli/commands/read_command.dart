@@ -259,7 +259,8 @@ Future<Uint8List> _readTypedBytes(
     final sym = await _resolveOrRaise(client, name);
     return client.readByName(name, sym.size);
   }
-  // coverage:ignore-start — dead since the pre-connect --type validation in
+  // dead since the pre-connect --type validation in
+  // coverage:ignore-start
   // run() rejects unknown types with the same normalization; kept so this
   // helper stays safe if ever called on a new path.
   throw FormatException('Unknown --type "$type"');

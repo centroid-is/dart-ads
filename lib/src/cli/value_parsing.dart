@@ -47,7 +47,8 @@ Uint8List parseHex(String input) {
   for (var i = 0; i < out.length; i++) {
     final byteStr = compact.substring(i * 2, i * 2 + 2);
     final value = int.tryParse(byteStr, radix: 16);
-    // coverage:ignore-start — dead defense-in-depth: the strict regex above
+    // dead defense-in-depth: the strict regex above
+    // coverage:ignore-start
     // already guarantees every 2-char substring parses, so tryParse cannot
     // return null here. Kept so a future regex relaxation cannot crash.
     if (value == null) {
@@ -211,7 +212,8 @@ String decodeTypedValue(String typeName, Uint8List bytes) {
       default:
         throw FormatException('Unknown type "$typeName"');
     }
-    // coverage:ignore-start — dead defense-in-depth: fixed-size types are
+    // dead defense-in-depth: fixed-size types are
+    // coverage:ignore-start
     // pre-guarded by _fixedSizes above, and the variable-length STRING/WSTRING
     // decoders are length-tolerant (clamp/floor, never RangeError). Kept so a
     // future codec change cannot leak a RangeError to the exit-code mapper.

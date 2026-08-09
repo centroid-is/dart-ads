@@ -345,7 +345,8 @@ class AmsRouter {
     }
     // Endpoint + direct-mode flag from the sealed transport target. Exhaustive
     // over the two subtypes (adding a mode is a compile-time prompt here).
-    // coverage:ignore-start — the switch's implicit no-match branch token is
+    // the switch's implicit no-match branch token is
+    // coverage:ignore-start
     // unreachable: TransportTarget is sealed and both subtypes are matched
     // (both real arms are covered; the VM still emits the dead edge).
     final (String host, int endpointPort, bool direct) = switch (mode) {

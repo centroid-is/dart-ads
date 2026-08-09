@@ -355,7 +355,8 @@ class AmsConnection {
   /// of the ~4 billion IDs is simultaneously pending, which the guard rejects
   /// up front.
   int _allocInvokeId() {
-    // coverage:ignore-start — reaching this needs ~4.3 billion
+    // reaching this needs ~4.3 billion
+    // coverage:ignore-start
     if (_pending.length >= 0xFFFFFFFE) {
       // simultaneously in-flight requests (each holding a Completer, an armed
       // Timer, and a map entry — hundreds of GB). It exists purely to bound
@@ -581,7 +582,8 @@ class AmsConnection {
         AdsCommandId.deleteDeviceNotification,
         buildDeleteNotificationPayload(handle: handle),
       ).then<void>((_) {}).catchError((Object _) {}));
-      // coverage:ignore-start — dead defense-in-depth: request() only throws
+      // dead defense-in-depth: request() only throws
+      // coverage:ignore-start
       // synchronously on a CLOSED connection, and no frame can reach _onFrame
       // after _failClose cancels the inbound subscription in the same
       // synchronous turn it latches _closed. Kept so a future dispatch-order

@@ -107,7 +107,8 @@ class PullCommand extends BaseAdsCommand {
           // Symmetric caps with push (snapshot_limits.dart): never emit a
           // snapshot push would refuse to load — that would silently break
           // the lossless pull->push round-trip contract.
-          // coverage:ignore-start — needs a >100,000-symbol table; the C++
+          // needs a >100,000-symbol table; the C++
+          // coverage:ignore-start
           // mock compiles in 4 symbols and no frame rewrite can inflate the
           // count. The sibling byte cap below IS covered (via a proxy that
           // rewrites a symbol's declared size).

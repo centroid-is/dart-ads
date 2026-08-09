@@ -183,7 +183,8 @@ class SubscribeCommand extends BaseAdsCommand {
           for (final s in signals) {
             try {
               await s.cancel();
-              // coverage:ignore-start — teardown never throws (defensive)
+              // teardown never throws (defensive
+              // coverage:ignore-start
             } catch (_) {}
             // coverage:ignore-end
           }
@@ -191,12 +192,14 @@ class SubscribeCommand extends BaseAdsCommand {
           try {
             // fires DeleteDeviceNotification (Always-Delete)
             await sub?.cancel();
-            // coverage:ignore-start — teardown never throws (defensive)
+            // teardown never throws (defensive
+            // coverage:ignore-start
           } catch (_) {}
           // coverage:ignore-end
           try {
             await session.close(); // idempotent
-            // coverage:ignore-start — teardown never throws (defensive)
+            // teardown never throws (defensive
+            // coverage:ignore-start
           } catch (_) {}
           // coverage:ignore-end
           if (hadSubscription) {
@@ -255,7 +258,8 @@ class SubscribeCommand extends BaseAdsCommand {
               if (!done.isCompleted) done.completeError(e, st);
               unawaited(teardown());
             },
-            // coverage:ignore-start — unreachable in practice: the connection
+            // unreachable in practice: the connection
+            // coverage:ignore-start
             // fan-out always addError()s before closing and cancelOnError is
             // set, so the stream ends via onError; kept for the Stream
             // contract (a clean done must still tear down).

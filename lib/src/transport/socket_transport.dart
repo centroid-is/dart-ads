@@ -75,7 +75,8 @@ class SocketTransport implements AdsTransport {
       // surface it as an inbound error so the normal disconnect fan-out runs,
       // then end the stream. If the consumer is already gone the events are
       // simply discarded — the done future itself is now always observed.
-      // coverage:ignore-start — timing-dependent on a real socket: locally
+      // timing-dependent on a real socket: locally
+      // coverage:ignore-start
       // the peer's RST usually reaches the READ half first (controller
       // already closed), so the write-error branch cannot be forced
       // deterministically in CI. Verified manually against a silent-read
