@@ -153,8 +153,9 @@ Set<int> _ignoredLines(String path) {
       return {for (var l = 1; l <= lines.length; l++) l};
     }
     if (line.contains('// coverage:ignore-start')) inRegion = true;
-    if (inRegion || line.contains('// coverage:ignore-line'))
+    if (inRegion || line.contains('// coverage:ignore-line')) {
       ignored.add(i + 1);
+    }
     if (line.contains('// coverage:ignore-end')) inRegion = false;
   }
   return ignored;
