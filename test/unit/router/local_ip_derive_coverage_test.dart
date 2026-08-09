@@ -1,6 +1,8 @@
 @Tags(['unit'])
 library;
 
+import 'dart:io';
+
 import 'package:dart_ads/dart_ads.dart';
 import 'package:dart_ads/src/transport/fake_transport.dart';
 import 'package:test/test.dart';
@@ -101,6 +103,82 @@ void main() {
       expect(router.getConnection(targetNetId), same(client.connection),
           reason: 'an underivable local address must not fail the connect');
       await client.connection.close();
+    });
+  });
+
+  group('default transport factory', () {
+    test('a router built without a factory dials over a real SocketTransport',
+        () async {
+      // The ONLY path that exercises the constructor's default factory. A
+      // loopback port is bound and immediately released, so the dial is
+      // guaranteed to be refused by the OS — no listener is ever involved and
+      // no bytes cross the wire; the point is that the default factory really
+      // produces a working SocketTransport rather than throwing on use.
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final deadPort = probe.port;
+      await probe.close();
+
+      final router = AmsRouter(connectTimeout: const Duration(seconds: 2))
+        ..setLocalAddress(AmsNetId(const [1, 2, 3, 4, 5, 6]));
+      addTearDown(router.close);
+
+      await expectLater(
+        router.connect(
+          targetNetId,
+          AmsPort.plcTc3,
+          mode: LocalRouterTarget(host: '127.0.0.1', port: deadPort),
+        ),
+        throwsA(anyOf(
+          isA<AdsConnectionException>(),
+          isA<SocketException>(),
+          isA<AdsRoutingException>(),
+        )),
+        reason: 'a refused dial surfaces as a connection/routing failure',
+      );
+
+      // The failed dial rolled its source-port slot back.
+      expect(router.openPort(), AmsRouter.portBase);
+    });
+  });
+
+  group('closed-router latch', () {
+    test('connect() after close() throws a StateError naming the remedy',
+        () async {
+      final router = fakeRouter('10.0.0.9')
+        ..setLocalAddress(AmsNetId(const [1, 2, 3, 4, 5, 6]));
+      await router.close();
+
+      expect(
+        () => router.connect(
+          targetNetId,
+          AmsPort.plcTc3,
+          mode: const LocalRouterTarget(host: targetHost),
+        ),
+        throwsA(isA<StateError>().having(
+          (e) => e.message,
+          'message',
+          allOf(
+            contains('AmsRouter is closed'),
+            contains('build a fresh AmsRouter'),
+          ),
+        )),
+      );
+    });
+
+    test('close() is terminal — a second close still leaves connect closed',
+        () async {
+      final router = fakeRouter('10.0.0.9');
+      await router.close();
+      await router.close();
+
+      expect(
+        () => router.connect(
+          targetNetId,
+          AmsPort.plcTc3,
+          mode: const LocalRouterTarget(host: targetHost),
+        ),
+        throwsA(isA<StateError>()),
+      );
     });
   });
 

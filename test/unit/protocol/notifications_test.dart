@@ -287,7 +287,8 @@ void main() {
       );
     });
 
-    test('the leading cbLength field is ignored (C++ parity), so either '
+    test(
+        'the leading cbLength field is ignored (C++ parity), so either '
         'counting convention parses', () {
       // The C++ NotificationDispatcher reads the leading length u32 and
       // discards it — its counting convention varies across stacks, and

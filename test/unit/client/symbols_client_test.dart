@@ -406,7 +406,8 @@ void main() {
       await expectLater(future, throwsA(isA<MalformedFrameException>()));
     });
 
-    test('full-size STRING buffer with short content decodes (CR-01)', () async {
+    test('full-size STRING buffer with short content decodes (CR-01)',
+        () async {
       final (client, fake) = await newClient();
       final future = client.readStringByName('MAIN.text', 81);
       await pumpEventQueue();

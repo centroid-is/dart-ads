@@ -13,8 +13,7 @@ bool globMatch(String pattern, String input) {
   var p = 0, s = 0;
   var star = -1, mark = 0;
   while (s < input.length) {
-    if (p < pattern.length &&
-        (pattern[p] == '?' || pattern[p] == input[s])) {
+    if (p < pattern.length && (pattern[p] == '?' || pattern[p] == input[s])) {
       p++;
       s++;
     } else if (p < pattern.length && pattern[p] == '*') {

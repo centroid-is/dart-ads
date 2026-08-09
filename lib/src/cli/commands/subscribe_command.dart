@@ -175,19 +175,30 @@ class SubscribeCommand extends BaseAdsCommand {
         Future<void>? teardownFuture;
 
         Future<void> doTeardown() async {
+          // The three catch arms below are dead defense-in-depth (kept so a
+          // future change in any awaited teardown call cannot make teardown
+          // throw): signal-watch cancel doesn't throw, the subscription's
+          // onCancel delegates to the library's swallowing Delete path, and
+          // session.close() is idempotent and tolerant.
           for (final s in signals) {
             try {
               await s.cancel();
-            } catch (_) {/* teardown never throws */}
+              // coverage:ignore-start — teardown never throws (defensive)
+            } catch (_) {}
+            // coverage:ignore-end
           }
           final hadSubscription = sub != null;
           try {
             // fires DeleteDeviceNotification (Always-Delete)
             await sub?.cancel();
-          } catch (_) {/* teardown never throws */}
+            // coverage:ignore-start — teardown never throws (defensive)
+          } catch (_) {}
+          // coverage:ignore-end
           try {
             await session.close(); // idempotent
-          } catch (_) {/* teardown never throws */}
+            // coverage:ignore-start — teardown never throws (defensive)
+          } catch (_) {}
+          // coverage:ignore-end
           if (hadSubscription) {
             // Observable teardown marker: proves the handle-release path ran on
             // this exit (the CONTEXT's headline no-leak property). The mock's
@@ -244,7 +255,12 @@ class SubscribeCommand extends BaseAdsCommand {
               if (!done.isCompleted) done.completeError(e, st);
               unawaited(teardown());
             },
+            // coverage:ignore-start — unreachable in practice: the connection
+            // fan-out always addError()s before closing and cancelOnError is
+            // set, so the stream ends via onError; kept for the Stream
+            // contract (a clean done must still tear down).
             onDone: () => unawaited(teardown()),
+            // coverage:ignore-end
             cancelOnError: true,
           );
 
@@ -252,9 +268,16 @@ class SubscribeCommand extends BaseAdsCommand {
           // signal now drives the SAME idempotent teardown, never a half-built
           // session. Ctrl-C (SIGINT) is the operator path; SIGTERM lets the
           // integration test drive the same clean teardown.
+          // The two handler BODIES cannot run under `dart test` (signalling
+          // our own PID would hit the test runner); they are exercised by the
+          // subprocess suite test/integration/cli_subscribe_test.dart, which
+          // SIGINT/SIGTERMs a real `ads subscribe` process and asserts the
+          // teardown marker.
           signals = <StreamSubscription<ProcessSignal>>[
+            // coverage:ignore-start
             ProcessSignal.sigint.watch().listen((_) => unawaited(teardown())),
             ProcessSignal.sigterm.watch().listen((_) => unawaited(teardown())),
+            // coverage:ignore-end
           ];
 
           return await done.future;

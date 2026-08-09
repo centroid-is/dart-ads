@@ -108,6 +108,29 @@ class AmsConnection {
   /// arrives before the handle is mapped), never as a parse failure (WR-03).
   int unregisteredNotifications = 0;
 
+  /// Count of parsed samples DROPPED because their subscriber was paused with
+  /// [maxPausedNotificationsPerHandle] samples already buffered — the bounded
+  /// overflow policy (C++ parity: the reference buffers notifications in a
+  /// fixed ring and drops on overflow; unbounded buffering against a paused
+  /// consumer would instead grow memory without limit).
+  int overflowNotifications = 0;
+
+  /// Count of compensating Deletes issued for a LATE AddDeviceNotification
+  /// response (the request timed out client-side, then the success response
+  /// arrived with no waiter). Without the compensation the device-side handle
+  /// would stream orphaned 0x08 frames for the connection's lifetime.
+  int lateAddCompensations = 0;
+
+  /// How many samples may buffer for one handle while its subscriber is
+  /// paused before further samples are dropped (counted in
+  /// [overflowNotifications]). Notifications are ephemeral state samples;
+  /// bounding the buffer is the C++-parity behavior.
+  static const int maxPausedNotificationsPerHandle = 10000;
+
+  /// Per-handle count of samples delivered while the subscriber was paused;
+  /// reset the moment a sample is delivered unpaused (or the handle dies).
+  final Map<int, int> _pausedBuffered = <int, int>{};
+
   /// Opens the underlying transport to [host]:[port] and wires the inbound
   /// byte stream into the frame reassembler.
   ///
@@ -304,6 +327,7 @@ class AmsConnection {
     } finally {
       if (identical(_demuxControllers[handle], victim)) {
         _demuxControllers.remove(handle);
+        _pausedBuffered.remove(handle);
       }
       // Fire-and-forget the close: a single-subscription controller with no
       // live listener only completes its close() future once listened, so
@@ -331,10 +355,16 @@ class AmsConnection {
   /// of the ~4 billion IDs is simultaneously pending, which the guard rejects
   /// up front.
   int _allocInvokeId() {
+    // coverage:ignore-start — reaching this needs ~4.3 billion
     if (_pending.length >= 0xFFFFFFFE) {
+      // simultaneously in-flight requests (each holding a Completer, an armed
+      // Timer, and a map entry — hundreds of GB). It exists purely to bound
+      // the skip loop below; untestable without that memory.
+      // (ignore-start sits on the if-line so its branch token is exempt too.)
       throw StateError(
         'no free invoke-IDs: ${_pending.length} requests already in flight',
       );
+      // coverage:ignore-end
     }
     var id = _nextInvokeId;
     while (_pending.containsKey(id)) {
@@ -346,8 +376,9 @@ class AmsConnection {
 
   /// Test seam: overrides the ID the allocator tries next, so wrap-around
   /// collision behaviour (WR-01) is testable without issuing 2^32 requests.
+  /// Clamped away from 0 — invoke-ID 0 is reserved for notification frames.
   @visibleForTesting
-  set debugNextInvokeId(int value) => _nextInvokeId = value;
+  set debugNextInvokeId(int value) => _nextInvokeId = value == 0 ? 1 : value;
 
   /// Builds the on-wire frame: 6-byte AMS/TCP wrapper + 32-byte AMS header +
   /// [payload], stamping [invokeId] and [commandId] via the real Phase-1
@@ -429,7 +460,20 @@ class AmsConnection {
             // Unknown handle: ignored per C++ parity, but COUNTED so a lost
             // registration race is observable to tests (WR-03).
             unregisteredNotifications++;
+          } else if (controller.isPaused) {
+            // Bounded buffering against a paused subscriber: beyond the cap,
+            // drop (and count) rather than grow memory without limit — the
+            // C++ reference's ring-buffer-overflow behavior. The counter
+            // resets when the subscriber resumes (next unpaused delivery).
+            final buffered = (_pausedBuffered[n.handle] ?? 0) + 1;
+            if (buffered > maxPausedNotificationsPerHandle) {
+              overflowNotifications++;
+            } else {
+              _pausedBuffered[n.handle] = buffered;
+              controller.add(n);
+            }
           } else {
+            _pausedBuffered.remove(n.handle);
             controller.add(n);
           }
         }
@@ -441,7 +485,12 @@ class AmsConnection {
 
     final pending = _pending.remove(header.invokeId);
     if (pending == null) {
-      // Late/unknown response is EXPECTED after a timeout — count, never throw.
+      // Late/unknown response is EXPECTED after a timeout — count, never
+      // throw. One case needs active repair: a LATE successful Add response
+      // means the device created a notification handle nobody learned — it
+      // would stream orphaned 0x08 frames forever, so issue a compensating
+      // Delete (quietly; the connection may be mid-teardown).
+      _maybeCompensateLateAdd(header, frame, availablePayload);
       droppedResponses++;
       return;
     }
@@ -496,6 +545,53 @@ class AmsConnection {
     );
   }
 
+  /// Issues a quiet compensating Delete when a LATE AddDeviceNotification
+  /// response arrives (its request already timed out client-side, so the
+  /// device-side handle was acquired with no owner — threat: it emits 0x08
+  /// frames for the connection's lifetime with nobody able to Delete it).
+  ///
+  /// Skipped for: non-Add commands, errored responses (no handle acquired),
+  /// a lying dataLength (untrustworthy payload), an unparsable payload, and a
+  /// handle that IS registered (that's a duplicated response to a completed
+  /// Add — deleting would kill a live subscription). Failures of the
+  /// compensating Delete itself are swallowed: this is best-effort repair,
+  /// typically racing a teardown.
+  void _maybeCompensateLateAdd(
+    AmsHeader header,
+    Uint8List frame,
+    int availablePayload,
+  ) {
+    if (header.commandId != AdsCommandId.addDeviceNotification) return;
+    if (header.errorCode != 0) return;
+    if (header.dataLength > availablePayload) return;
+    const headersLength = AmsTcpHeader.byteLength + AmsHeader.byteLength;
+    final int handle;
+    try {
+      final decoded = decodeAddNotificationResponse(Uint8List.sublistView(
+          frame, headersLength, headersLength + header.dataLength));
+      if (decoded.result != 0) return;
+      handle = decoded.handle;
+    } on Object {
+      return; // unparsable payload: nothing trustworthy to delete.
+    }
+    if (_demuxControllers.containsKey(handle)) return;
+    lateAddCompensations++;
+    try {
+      unawaited(request(
+        AdsCommandId.deleteDeviceNotification,
+        buildDeleteNotificationPayload(handle: handle),
+      ).then<void>((_) {}).catchError((Object _) {}));
+      // coverage:ignore-start — dead defense-in-depth: request() only throws
+      // synchronously on a CLOSED connection, and no frame can reach _onFrame
+      // after _failClose cancels the inbound subscription in the same
+      // synchronous turn it latches _closed. Kept so a future dispatch-order
+      // change cannot let the throw escape the frame handler.
+    } on Object {
+      // The handle dies with the connection anyway, nothing left to repair.
+    }
+    // coverage:ignore-end
+  }
+
   /// Single-shot disconnect fan-out (TRANS-03).
   ///
   /// Ordering: set `_closed` first (fail-fast for re-entrancy) → snapshot+clear
@@ -510,7 +606,15 @@ class AmsConnection {
   void _failClose(Object cause) {
     if (_closed) return;
     _closed = true;
-    _subscription?.cancel();
+    // The cancel future may carry a socket error; observe it so it cannot
+    // become an unhandled zone error, and drop the reference (the
+    // subscription is dead either way).
+    final subscription = _subscription;
+    _subscription = null;
+    if (subscription != null) {
+      unawaited(
+          subscription.cancel().then<void>((_) {}, onError: (Object _) {}));
+    }
 
     final error = _asConnectionException(cause);
 
@@ -526,12 +630,17 @@ class AmsConnection {
       controller.close();
     }
     _demuxControllers.clear();
+    _pausedBuffered.clear();
 
     // Chain [done] off the transport teardown rather than completing it
     // eagerly: SocketTransport.close() awaits flush() before destroy(), and
     // `await conn.close()` must not return while the fd is still open.
-    // _failClose itself stays synchronous and single-shot.
-    _transport.close().whenComplete(() {
+    // _failClose itself stays synchronous and single-shot; a teardown error
+    // is observed (not rethrown) so it cannot surface as unhandled.
+    _transport
+        .close()
+        .then<void>((_) {}, onError: (Object _) {})
+        .whenComplete(() {
       if (!_doneCompleter.isCompleted) {
         _doneCompleter.complete();
       }

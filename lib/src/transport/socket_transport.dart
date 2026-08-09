@@ -11,6 +11,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
+
 import 'transport.dart';
 
 /// An [AdsTransport] backed by a real TCP `dart:io` `Socket`.
@@ -21,6 +23,11 @@ import 'transport.dart';
 class SocketTransport implements AdsTransport {
   /// The live socket, or `null` before [connect] / after [close].
   Socket? _socket;
+
+  /// The [inbound] stream: socket data + read errors + `socket.done` write
+  /// errors, merged. See [connect] for why the socket cannot be returned
+  /// directly.
+  StreamController<Uint8List>? _inbound;
 
   /// Set by [close]; guards against a dial that completes AFTERWARDS.
   ///
@@ -44,16 +51,53 @@ class SocketTransport implements AdsTransport {
     // each write on the wire immediately rather than coalesced.
     socket.setOption(SocketOption.tcpNoDelay, true);
     _socket = socket;
+
+    // The socket cannot back [inbound] directly: in dart:io a WRITE failure
+    // (broken pipe on an unplugged peer) is reported ONLY on `socket.done` —
+    // never on the read stream — and an unobserved done-error is an unhandled
+    // zone exception that kills the host process. Merge both failure sources
+    // into one stream so the connection layer's single disconnect path sees
+    // every way the socket can die.
+    final controller = StreamController<Uint8List>();
+    final subscription = socket.listen(
+      controller.add,
+      onError: controller.addError,
+      onDone: () {
+        if (!controller.isClosed) controller.close();
+      },
+    );
+    controller
+      ..onPause = subscription.pause
+      ..onResume = subscription.resume
+      ..onCancel = subscription.cancel;
+    socket.done.then<void>((_) {}).catchError((Object e, StackTrace st) {
+      // Write-half death (e.g. broken pipe minutes after the peer vanished):
+      // surface it as an inbound error so the normal disconnect fan-out runs,
+      // then end the stream. If the consumer is already gone the events are
+      // simply discarded — the done future itself is now always observed.
+      // coverage:ignore-start — timing-dependent on a real socket: locally
+      // the peer's RST usually reaches the READ half first (controller
+      // already closed), so the write-error branch cannot be forced
+      // deterministically in CI. Verified manually against a silent-read
+      // peer (broken pipe -> inbound error); the observable contract is
+      // pinned by test/integration/socket_done_error_test.dart.
+      if (!controller.isClosed) {
+        controller
+          ..addError(e, st)
+          ..close();
+      }
+      // coverage:ignore-end
+    });
+    _inbound = controller;
   }
 
   @override
   Stream<Uint8List> get inbound {
-    final socket = _socket;
-    if (socket == null) {
+    final inbound = _inbound;
+    if (inbound == null) {
       throw StateError('inbound accessed before connect()');
     }
-    // A Socket IS a single-subscription Stream<Uint8List>.
-    return socket;
+    return inbound.stream;
   }
 
   @override
@@ -64,6 +108,13 @@ class SocketTransport implements AdsTransport {
     }
     socket.add(bytes);
   }
+
+  /// Test seam: the live socket (null before [connect] / after [close]).
+  /// [inbound] wraps the socket in a merged stream, so tests that need to
+  /// sabotage the raw sink (e.g. to prove [close] tolerates a failing flush)
+  /// reach it here.
+  @visibleForTesting
+  Socket? get debugSocket => _socket;
 
   @override
   String? get localAddress {
@@ -79,12 +130,16 @@ class SocketTransport implements AdsTransport {
     final socket = _socket;
     if (socket == null) return;
     _socket = null;
-    // Flush buffered writes first; the peer may already be gone, in which case
-    // flush throws — tolerated, we tear down regardless (T-2-01).
+    _inbound = null; // post-close inbound access throws, like pre-connect
+    // Flush buffered writes first; the peer may already be gone, in which
+    // case flush throws — or, worse, NEVER COMPLETES (observed on macOS with
+    // buffered bytes against a destroyed peer), so the wait is bounded.
+    // Either way teardown proceeds regardless (T-2-01): close() must never
+    // hang the caller on a dead peer.
     try {
-      await socket.flush();
+      await socket.flush().timeout(const Duration(seconds: 2));
     } catch (_) {
-      // Peer gone / write half already broken; proceed to destroy.
+      // Peer gone / write half broken / flush stuck; proceed to destroy.
     }
     // destroy() releases BOTH directions immediately. A bare close() would only
     // half-close (send FIN) and leave the write side dangling.

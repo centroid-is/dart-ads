@@ -91,8 +91,7 @@ void main() {
       expect(result.stderr, contains(adsErrorText(0x710)));
     });
 
-    test('AdsRoutingException (an AdsException subtype) maps the same',
-        () async {
+    test('a reverse-route timeout stays ADS-level (exit 1)', () async {
       final result = await _run(
         () => throw AdsRoutingException.directTimeout(
           AmsNetId.parse('192.168.0.100.1.1'),
@@ -100,7 +99,36 @@ void main() {
       );
       expect(result.code, exitAdsError);
       expect(result.stderr, contains('ads error 0x745'));
+      expect(result.stderr, contains('reverse ADS route'),
+          reason: 'the remediation, not the terse table text, is what helps');
     });
+
+    test('a missing route stays ADS-level (exit 1)', () async {
+      final result = await _run(
+        () => throw AdsRoutingException.missingRoute(
+          AmsNetId.parse('192.168.0.100.1.1'),
+        ),
+      );
+      expect(result.code, exitAdsError);
+      expect(result.stderr, contains('ads error 0x7'));
+    });
+  });
+
+  test('a DIAL timeout is transport-family (exit 3) despite its ADS code',
+      () async {
+    // AdsRoutingKind.dialTimeout travels as an AdsException (0x0745) so library
+    // callers can catch one family — but nothing ADS-level ever happened, so
+    // the CLI must report it as a transport failure, not a device error.
+    final result = await _run(
+      () => throw AdsRoutingException.dialTimeout(
+        AmsNetId.parse('192.168.0.100.1.1'),
+        '10.0.0.9',
+        48898,
+        const Duration(seconds: 5),
+      ),
+    );
+    expect(result.code, exitTransport);
+    expect(result.stderr, contains('transport error'));
   });
 
   group('usage family -> exit 2', () {

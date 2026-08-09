@@ -63,6 +63,53 @@ void main() {
     return (run: run, dropped: proxy.dropped);
   }
 
+  group('a device-declared size that would break the pull/push round-trip', () {
+    // MAIN.temp's symbol-table entry, as {indexGroup 0x4020, indexOffset 0x60,
+    // size}: a unique 12-byte run in the upload blob (no other symbol sits at
+    // offset 0x60). Rewriting only the size field keeps every declared length
+    // in the blob valid while making the table claim a 5 MiB symbol.
+    const declaredSizeEight = <int>[
+      0x20, 0x40, 0x00, 0x00, // indexGroup 0x4020
+      0x60, 0x00, 0x00, 0x00, // indexOffset 0x60
+      0x08, 0x00, 0x00, 0x00, // size 8
+    ];
+    const declaredSizeFiveMiB = <int>[
+      0x20, 0x40, 0x00, 0x00, //
+      0x60, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x50, 0x00, // size 0x00500000
+    ];
+
+    Future<CliRun> runInflated(List<String> verbArgs) async {
+      final proxy = await RewritingProxy.start(
+        server.port,
+        byteRewrites: <({List<int> from, List<int> to})>[
+          (from: declaredSizeEight, to: declaredSizeFiveMiB),
+        ],
+      );
+      addTearDown(proxy.close);
+      return runCli(loopbackArgs(proxy.port, verbArgs));
+    }
+
+    test('pull --values refuses to emit a snapshot push would reject (exit 2)',
+        () async {
+      // The caps are symmetric on purpose: emitting a snapshot over push's
+      // 4 MiB total-value cap would silently break the lossless round trip.
+      final result = await runInflated(<String>['pull', '--values']);
+      expect(result.code, 2, reason: result.diagnostic);
+      expect(result.stderr, contains('exceeding'));
+      expect(result.stderr, contains('--filter'),
+          reason: 'the operator needs to be told how to narrow the pull');
+    });
+
+    test('a symbols-only pull is unaffected by the value cap (exit 0)',
+        () async {
+      // The cap applies to VALUES; metadata alone is small no matter what the
+      // device declares.
+      final result = await runInflated(<String>['pull']);
+      expect(result.code, 0, reason: result.diagnostic);
+    });
+  });
+
   group('a declared type the value codec does not know', () {
     const unknownType = <String, String>{'LREAL': 'XREAL'};
 

@@ -92,7 +92,7 @@ void main() {
       () async {
     final transport = SocketTransport();
     await transport.connect('127.0.0.1', server.port);
-    final socket = transport.inbound as Socket;
+    final socket = transport.debugSocket!;
 
     // Put the sink into a state where flush() fails. The production trigger is
     // a peer that vanished mid-write (the write error surfaces through

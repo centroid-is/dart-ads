@@ -30,6 +30,7 @@ import 'dart:io';
 const Set<String> allowedAbsent = {
   'lib/dart_ads.dart', // pure export barrel
   'lib/src/cli/exit_codes.dart', // const-only exit-code table
+  'lib/src/cli/snapshot_limits.dart', // const-only snapshot caps
   'lib/src/transport/transport.dart', // abstract interface only
 };
 
@@ -81,9 +82,8 @@ void main(List<String> args) {
 
   // Every lib file must either have coverage data or be explicitly allowed
   // to have none — a file the suite stopped loading must not pass silently.
-  final present = sources
-      .map((s) => s.replaceFirst('package:dart_ads/', 'lib/'))
-      .toSet();
+  final present =
+      sources.map((s) => s.replaceFirst('package:dart_ads/', 'lib/')).toSet();
   final libFiles = Directory('lib')
       .listSync(recursive: true)
       .whereType<File>()
@@ -153,7 +153,8 @@ Set<int> _ignoredLines(String path) {
       return {for (var l = 1; l <= lines.length; l++) l};
     }
     if (line.contains('// coverage:ignore-start')) inRegion = true;
-    if (inRegion || line.contains('// coverage:ignore-line')) ignored.add(i + 1);
+    if (inRegion || line.contains('// coverage:ignore-line'))
+      ignored.add(i + 1);
     if (line.contains('// coverage:ignore-end')) inRegion = false;
   }
   return ignored;

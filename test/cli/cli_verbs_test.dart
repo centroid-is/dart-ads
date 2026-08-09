@@ -82,6 +82,15 @@ void main() {
       expect(result.stdout, isNot(contains('MAIN.temp')));
     });
 
+    test('a filter whose * has nothing left to match still matches', () async {
+      // The trailing-star case: the literal prefix consumes the whole name and
+      // the `*` is left over with an empty input to swallow.
+      final result = await run(<String>['browse', '--filter', 'MAIN.counter*']);
+      expect(result.code, 0, reason: result.diagnostic);
+      expect(result.stdout, contains('MAIN.counter'));
+      expect(result.stdout, isNot(contains('MAIN.text')));
+    });
+
     test('a filter matching nothing prints only the header', () async {
       final result = await run(<String>['browse', '--filter', 'PRG.*']);
       expect(result.code, 0, reason: result.diagnostic);
@@ -276,6 +285,19 @@ void main() {
       expect(result.stdout, contains('wrote 4 bytes'));
     });
 
+    test('a by-name --raw of the wrong byte count is refused (exit 2)',
+        () async {
+      // The typed path's no-truncation guarantee holds on the raw branch too:
+      // one byte into a 4-byte DINT must never reach the PLC.
+      final result = await run(<String>[
+        'write', '--name', 'MAIN.counter', //
+        '--raw', '0x01',
+      ]);
+      expect(result.code, 2, reason: result.diagnostic);
+      expect(result.stderr, contains('1 byte(s)'));
+      expect(result.stderr, contains('4 byte(s)'));
+    });
+
     test('a value the declared type cannot hold is a usage error (exit 2)',
         () async {
       final result = await run(
@@ -412,6 +434,17 @@ void main() {
       final doc = jsonDecode(result.stdout) as Map<String, Object?>;
       expect(doc['symbols'], isEmpty);
     });
+
+    test('an unwritable --out fails before the connect and the browse (exit 2)',
+        () async {
+      // Discovering the bad path only after the full browse/sumRead round-trip
+      // would waste the work and report the wrong failure.
+      final missing = '${tmp.path}${Platform.pathSeparator}no-such-dir'
+          '${Platform.pathSeparator}snap.json';
+      final result = await run(<String>['pull', '--values', '--out', missing]);
+      expect(result.code, 2, reason: result.diagnostic);
+      expect(result.stderr, contains('output directory does not exist'));
+    });
   });
 
   group('push', () {
@@ -469,6 +502,55 @@ void main() {
       expect(result.stdout, contains('OK    MAIN.counter'));
       expect(result.stdout, contains('FAIL  doomed'));
       expect(result.stdout, contains('1/2 writable item(s) applied'));
+    });
+
+    test('valueless symbols are skipped and counted in the report (exit 0)',
+        () async {
+      final path = write('skipped.json', <String, Object?>{
+        'schema': 'dart-ads/pull/1',
+        'symbols': <Object?>[
+          <String, Object?>{
+            'name': 'MAIN.counter',
+            'value': '0x2a000000',
+            'indexGroup': 0x4020,
+            'indexOffset': 0,
+            'size': 4,
+          },
+          // A symbols-only (or failed-read) item: nothing to write.
+          <String, Object?>{
+            'name': 'MAIN.flag',
+            'indexGroup': 0x4020,
+            'indexOffset': 4,
+            'size': 1,
+          },
+        ],
+      });
+
+      final result = await run(<String>['push', '--in', path]);
+      expect(result.code, 0, reason: result.diagnostic);
+      expect(result.stdout, contains('1/1 writable item(s) applied'));
+      expect(result.stdout, contains('1 symbol(s) skipped: no value'));
+    });
+
+    test('--force applies a snapshot pulled from another PLC (exit 0)',
+        () async {
+      final path = write('forced.json', <String, Object?>{
+        'schema': 'dart-ads/pull/1',
+        'target': '10.9.9.9.1.1', // not the --target we push to
+        'symbols': <Object?>[
+          <String, Object?>{
+            'name': 'MAIN.counter',
+            'value': '0x2a000000',
+            'indexGroup': 0x4020,
+            'indexOffset': 0,
+            'size': 4,
+          },
+        ],
+      });
+
+      final result = await run(<String>['push', '--in', path, '--force']);
+      expect(result.code, 0, reason: result.diagnostic);
+      expect(result.stdout, contains('1/1 writable item(s) applied'));
     });
   });
 

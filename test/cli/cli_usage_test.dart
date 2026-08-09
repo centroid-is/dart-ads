@@ -188,6 +188,33 @@ void main() {
       expect(run.code, 2, reason: run.diagnostic);
       expect(run.stderr, contains('--name'));
     });
+
+    test('--raw with --type is contradictory (exit 2)', () async {
+      final run = await runCli(_args(<String>[
+        'read', '--name', 'MAIN.counter', //
+        '--raw', '--type', 'dint',
+      ]));
+      expect(run.code, 2, reason: run.diagnostic);
+      expect(run.stderr, contains('contradictory'));
+    });
+
+    test('--len on a by-name read is rejected (exit 2)', () async {
+      // A named read sizes itself from the symbol; --len would be ignored,
+      // which is worse than refusing it.
+      final run = await runCli(
+          _args(<String>['read', '--name', 'MAIN.counter', '--len', '4']));
+      expect(run.code, 2, reason: run.diagnostic);
+      expect(run.stderr, contains('--len applies only to a raw'));
+    });
+
+    test('--type on a raw group/offset read is rejected (exit 2)', () async {
+      final run = await runCli(_args(<String>[
+        'read', '--group', '0x4020', //
+        '--offset', '0', '--len', '4', '--type', 'dint',
+      ]));
+      expect(run.code, 2, reason: run.diagnostic);
+      expect(run.stderr, contains('--type applies only to a --name read'));
+    });
   });
 
   group('write flag guards', () {
@@ -220,6 +247,17 @@ void main() {
           await runCli(_args(<String>['write', '--name', 'MAIN.counter']));
       expect(run.code, 2, reason: run.diagnostic);
       expect(run.stderr, contains('--value'));
+    });
+
+    test('--raw with --type is contradictory (exit 2)', () async {
+      // --raw bytes go to the PLC verbatim; a --type alongside them would
+      // suggest an encoding that never happens.
+      final run = await runCli(_args(<String>[
+        'write', '--name', 'MAIN.counter', //
+        '--raw', '0x01020304', '--type', 'dint',
+      ]));
+      expect(run.code, 2, reason: run.diagnostic);
+      expect(run.stderr, contains('contradictory'));
     });
   });
 
@@ -456,6 +494,46 @@ void main() {
       final run = await runCli(_args(<String>['push', '--in', path]));
       expect(run.code, 2, reason: run.diagnostic);
       expect(run.stderr, contains('total cap'));
+    });
+
+    test('an oversized --in file is refused before it is read (exit 2)',
+        () async {
+      // The item/byte caps inside the parser cannot help once a huge file has
+      // been materialized as a String, so the size gate runs first. A sparse
+      // file proves the gate never reads the contents.
+      final path = '${tmp.path}${Platform.pathSeparator}huge.json';
+      final handle = File(path).openSync(mode: FileMode.write);
+      handle
+        ..truncateSync(64 * 1024 * 1024 + 1)
+        ..closeSync();
+
+      final run = await runCli(_args(<String>['push', '--in', path]));
+      expect(run.code, 2, reason: run.diagnostic);
+      expect(run.stderr, contains('exceeding'));
+    });
+
+    test('a snapshot pulled from another PLC is refused (exit 2)', () async {
+      // Silently applying a staging snapshot to production is the failure this
+      // guard exists for.
+      final path = file(
+          'othertarget.json',
+          jsonEncode(<String, Object?>{
+            'schema': 'dart-ads/pull/1',
+            'target': '10.9.9.9.1.1',
+            'symbols': <Object?>[
+              <String, Object?>{
+                'name': 'MAIN.counter',
+                'value': '0x2a000000',
+                'indexGroup': 0x4020,
+                'indexOffset': 0,
+                'size': 4,
+              },
+            ],
+          }));
+      final run = await runCli(_args(<String>['push', '--in', path]));
+      expect(run.code, 2, reason: run.diagnostic);
+      expect(run.stderr, contains('10.9.9.9.1.1'));
+      expect(run.stderr, contains('--force'));
     });
 
     test('--dry-run lists intended writes without dialing (exit 0)', () async {

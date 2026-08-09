@@ -142,6 +142,26 @@ void main() {
       expect(AmsAddr(netIdA, 852) < AmsAddr(netIdA, 851), isFalse);
     });
 
+    test('the other three ordering operators follow compareTo', () {
+      final a = AmsAddr(netIdA, 851);
+      final same = AmsAddr(AmsNetId.parse('192.168.0.1.1.1'), 851);
+      final higherPort = AmsAddr(netIdA, 852);
+      final higherNetId = AmsAddr(netIdB, 1);
+
+      expect(a <= higherPort, isTrue);
+      expect(a <= same, isTrue, reason: 'equal addresses satisfy <=');
+      expect(higherPort <= a, isFalse);
+
+      expect(higherPort > a, isTrue);
+      expect(higherNetId > a, isTrue, reason: 'netId outranks port');
+      expect(a > higherPort, isFalse);
+      expect(a > same, isFalse);
+
+      expect(higherPort >= a, isTrue);
+      expect(a >= same, isTrue, reason: 'equal addresses satisfy >=');
+      expect(a >= higherPort, isFalse);
+    });
+
     test('toString renders netId:port', () {
       expect(AmsAddr(netIdA, 851).toString(), 'AmsAddr(192.168.0.1.1.1:851)');
     });

@@ -203,9 +203,8 @@ _Snapshot _parseSnapshot(String text) {
     throw FormatException(
         'snapshot schema must be "$_schema", got "${decoded['schema']}"');
   }
-  final target = decoded['target'] is String
-      ? (decoded['target'] as String).trim()
-      : '';
+  final target =
+      decoded['target'] is String ? (decoded['target'] as String).trim() : '';
   final rawSymbols = decoded['symbols'];
   if (rawSymbols is! List) {
     throw const FormatException('snapshot "symbols" must be a list');

@@ -112,7 +112,7 @@ class WriteCommand extends BaseAdsCommand {
         if (hasRaw && typeOpt != null && typeOpt.isNotEmpty) {
           throw UsageException(
             '--raw and --type are contradictory: --raw bytes are written '
-            'verbatim (use --value with --type)',
+                'verbatim (use --value with --type)',
             '',
           );
         }

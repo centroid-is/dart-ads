@@ -14,8 +14,9 @@ import 'package:test/test.dart';
 /// not export.
 void main() {
   group('FakeTransport', () {
-    test('add() records the exact bytes into written', () {
+    test('add() records the exact bytes into written', () async {
       final transport = FakeTransport();
+      await transport.connect('fake', 0);
       final frame = Uint8List.fromList([0xDE, 0xAD, 0xBE, 0xEF]);
 
       transport.add(frame);
@@ -24,8 +25,10 @@ void main() {
       expect(transport.written.single, equals(frame));
     });
 
-    test('add() copies so later caller mutation cannot corrupt the record', () {
+    test('add() copies so later caller mutation cannot corrupt the record',
+        () async {
       final transport = FakeTransport();
+      await transport.connect('fake', 0);
       final buffer = Uint8List.fromList([1, 2, 3]);
 
       transport.add(buffer);
@@ -36,6 +39,7 @@ void main() {
 
     test('feed() delivers bytes to an inbound subscriber, in order', () async {
       final transport = FakeTransport();
+      await transport.connect('fake', 0);
       final received = <Uint8List>[];
       final done = Completer<void>();
 
@@ -53,6 +57,7 @@ void main() {
 
     test('simulateDisconnect() with no arg triggers inbound onDone', () async {
       final transport = FakeTransport();
+      await transport.connect('fake', 0);
       final done = Completer<void>();
       var errored = false;
 
@@ -70,6 +75,7 @@ void main() {
 
     test('simulateDisconnect(error) delivers that error via onError', () async {
       final transport = FakeTransport();
+      await transport.connect('fake', 0);
       final caught = Completer<Object>();
       final boom = StateError('peer reset');
 

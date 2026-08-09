@@ -159,15 +159,18 @@ class _CaptureStdout implements Stdout {
 /// complete AMS/TCP frames on the server->client direction, and drop the
 /// connection on demand.
 ///
-/// Two CLI paths cannot be reached against the unmodified mock, because its
-/// symbol table is compiled in:
+/// Several CLI paths cannot be reached against the unmodified mock, because
+/// its symbol table is compiled in:
 ///   * a symbol whose DECLARED type is not codec-known (the `read` verb's
 ///     raw-hex fallback) — rewrite `LREAL` to a nonsense type of equal length;
 ///   * a name that is absent from the browse table but that the device still
 ///     resolves by handle (the `_resolveOrRaise` "surprise success" release) —
-///     rewrite the name inside the symbol-upload blob only.
-/// Both replacements are LENGTH-PRESERVING, so every declared length in the
-/// blob stays valid.
+///     rewrite the name inside the symbol-upload blob only;
+///   * a device declaring a symbol far larger than the snapshot caps allow —
+///     rewrite the entry's u32 size field (a `byteRewrites` entry, since the
+///     field is not text).
+/// Every rewrite is LENGTH-PRESERVING, so all the blob's declared lengths stay
+/// valid.
 ///
 /// It can also cut the connection the moment the client sends a request for a
 /// chosen index group ([dropOnIndexGroup]) — the deterministic way to make one
@@ -191,7 +194,7 @@ class RewritingProxy {
 
   final ServerSocket _server;
   final int _upstreamPort;
-  final Map<String, String> _replacements;
+  final List<({List<int> from, List<int> to})> _replacements;
   final int? _dropOnIndexGroup;
   final List<Socket> _sockets = <Socket>[];
 
@@ -211,17 +214,28 @@ class RewritingProxy {
   /// With [dropOnIndexGroup] set, the first client request naming that index
   /// group is NOT forwarded: the connection is destroyed instead, so that one
   /// round-trip fails as a disconnect while everything before it succeeded.
+  /// [byteRewrites] does the same for non-textual fields (a declared u32 size,
+  /// say), which an ASCII replacement cannot express.
   static Future<RewritingProxy> start(
     int upstreamPort, {
     Map<String, String> replacements = const <String, String>{},
+    List<({List<int> from, List<int> to})> byteRewrites = const <({
+      List<int> from,
+      List<int> to
+    })>[],
     int? dropOnIndexGroup,
   }) async {
-    for (final entry in replacements.entries) {
-      if (entry.key.length != entry.value.length) {
+    final rewrites = <({List<int> from, List<int> to})>[
+      for (final entry in replacements.entries)
+        (from: ascii.encode(entry.key), to: ascii.encode(entry.value)),
+      ...byteRewrites,
+    ];
+    for (final rewrite in rewrites) {
+      if (rewrite.from.length != rewrite.to.length) {
         throw ArgumentError.value(
-          replacements,
-          'replacements',
-          'a rewrite must preserve length ("${entry.key}" -> "${entry.value}")',
+          rewrite,
+          'rewrite',
+          'a rewrite must preserve length (${rewrite.from} -> ${rewrite.to})',
         );
       }
     }
@@ -229,7 +243,7 @@ class RewritingProxy {
     final proxy = RewritingProxy._(
       server,
       upstreamPort,
-      replacements,
+      rewrites,
       dropOnIndexGroup,
     );
     server.listen(proxy._accept);
@@ -290,9 +304,9 @@ class RewritingProxy {
   Uint8List _rewrite(Uint8List frame) {
     if (_replacements.isEmpty) return frame;
     final out = Uint8List.fromList(frame);
-    for (final entry in _replacements.entries) {
-      final needle = ascii.encode(entry.key);
-      final value = ascii.encode(entry.value);
+    for (final entry in _replacements) {
+      final needle = entry.from;
+      final value = entry.to;
       for (var i = 0; i + needle.length <= out.length; i++) {
         var hit = true;
         for (var j = 0; j < needle.length; j++) {

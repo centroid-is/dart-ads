@@ -113,7 +113,7 @@ class ReadCommand extends BaseAdsCommand {
           if (lenOpt != null && lenOpt.isNotEmpty) {
             throw UsageException(
               '--len applies only to a raw --group/--offset read '
-              '(a --name read sizes itself from the symbol)',
+                  '(a --name read sizes itself from the symbol)',
               '',
             );
           }
@@ -259,7 +259,11 @@ Future<Uint8List> _readTypedBytes(
     final sym = await _resolveOrRaise(client, name);
     return client.readByName(name, sym.size);
   }
+  // coverage:ignore-start — dead since the pre-connect --type validation in
+  // run() rejects unknown types with the same normalization; kept so this
+  // helper stays safe if ever called on a new path.
   throw FormatException('Unknown --type "$type"');
+  // coverage:ignore-end
 }
 
 /// Fixed wire sizes (bytes) for the codec-known scalar types, mirroring the

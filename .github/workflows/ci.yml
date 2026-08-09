@@ -119,3 +119,13 @@ jobs:
 
       - name: Run full test suite
         run: dart test
+
+      # 100% line + branch coverage gate: reruns the suite under the VM
+      # coverage collector (branch data comes from the raw JSON — the LCOV
+      # formatter drops it) and fails on ANY uncovered line or branch in lib/.
+      # Ignore markers require an adjacent justification; see
+      # tool/coverage_gate.dart.
+      - name: Coverage gate (100% line + branch)
+        run: |
+          dart run coverage:test_with_coverage --branch-coverage -- -x slow
+          dart run tool/coverage_gate.dart
