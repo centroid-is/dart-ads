@@ -13,6 +13,7 @@ import 'package:dart_ads/dart_ads.dart';
 import '../base_command.dart';
 import '../connection.dart';
 import '../exit_codes.dart';
+import '../glob_match.dart';
 
 /// `ads browse` — browse/list PLC symbols.
 class BrowseCommand extends BaseAdsCommand {
@@ -47,9 +48,8 @@ class BrowseCommand extends BaseAdsCommand {
         try {
           var symbols = await session.client.browseSymbols();
           if (filter != null && filter.isNotEmpty) {
-            final re = _globToRegExp(filter);
             symbols = symbols
-                .where((s) => re.hasMatch(s.name))
+                .where((s) => globMatch(filter, s.name))
                 .toList(growable: false);
           }
 
@@ -113,24 +113,4 @@ void _printTable(List<AdsSymbolInfo> symbols) {
     }
     print(sb.toString().trimRight());
   }
-}
-
-/// Translates a simple `*`/`?` glob into a [RegExp] anchored to a full-string
-/// match. `*` matches any run, `?` matches one character; every other regex
-/// metacharacter is escaped so a glob like `MAIN.c*` matches literally on the
-/// dot and only wildcards on `*`/`?`.
-RegExp _globToRegExp(String glob) {
-  final sb = StringBuffer('^');
-  for (final unit in glob.split('')) {
-    switch (unit) {
-      case '*':
-        sb.write('.*');
-      case '?':
-        sb.write('.');
-      default:
-        sb.write(RegExp.escape(unit));
-    }
-  }
-  sb.write(r'$');
-  return RegExp(sb.toString());
 }

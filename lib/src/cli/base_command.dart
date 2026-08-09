@@ -4,10 +4,12 @@
 /// [BaseAdsCommand.guarded] runs a verb body and maps a thrown error to one of
 /// the four stable exit codes, rendering it to stderr, IN THIS PRECEDENCE:
 ///   1. transport family (`AdsTimeoutException`, `AdsConnectionException`,
-///      `SocketException`) → exit `3`;
-///   2. ADS family (`AdsException`, incl. `AdsRoutingException`) → exit `1`,
-///      printed as `ads error 0x<hex> <NAME>: <text>` — the human-readable name
-///      is ALWAYS present, never bare hex alone;
+///      `SocketException`, and an `AdsRoutingException` of kind
+///      `dialTimeout` — an unreachable endpoint is a transport failure even
+///      though it travels as an ADS 0x0745) → exit `3`;
+///   2. ADS family (`AdsException`, incl. the other `AdsRoutingException`
+///      kinds) → exit `1`, printed as `ads error 0x<hex> <NAME>: <text>` — the
+///      human-readable name is ALWAYS present, never bare hex alone;
 ///   3. usage family (`UsageException`, `FormatException`, `ArgumentError`) →
 ///      exit `2`.
 /// Anything else is an unexpected fault: printed and mapped to exit `1`.
@@ -44,9 +46,25 @@ abstract class BaseAdsCommand extends Command<int> {
       // Transport family (3/3): the dial itself was refused/unreachable.
       stderr.writeln('transport error: ${error.message}');
       return exitTransport;
+    } on AdsRoutingException catch (error) {
+      // A DIAL timeout is transport-family (exit 3) per the exit_codes.dart
+      // contract — nothing ADS-level ever happened, the endpoint is simply
+      // unreachable; it merely travels as an AdsException (0x0745) so library
+      // callers can catch one family. The other routing kinds (missing route,
+      // reverse-route timeout, endpoint conflict) are genuine ADS-level
+      // diagnostics and stay exit 1.
+      if (error.kind == AdsRoutingKind.dialTimeout) {
+        stderr.writeln('transport error: $error');
+        return exitTransport;
+      }
+      stderr.writeln(
+        'ads error 0x${error.code.toRadixString(16)} '
+        '${adsErrorName(error.code)}: ${error.remediation}',
+      );
+      return exitAdsError;
     } on AdsException catch (error) {
-      // ADS family (incl. AdsRoutingException): always render the human name
-      // alongside the code — never bare hex alone.
+      // ADS family: always render the human name alongside the code — never
+      // bare hex alone.
       stderr.writeln(
         'ads error 0x${error.code.toRadixString(16)} '
         '${adsErrorName(error.code)}: ${adsErrorText(error.code)}',

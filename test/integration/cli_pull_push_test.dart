@@ -116,7 +116,7 @@ void main() {
     final push = await runCli(<String>['push', '--in', first]);
     expect(push.exitCode, 0,
         reason: 'a snapshot pushed back must all-pass; ${push.stderr}');
-    expect(push.stdout as String, contains('4/4 applied'));
+    expect(push.stdout as String, contains('4/4 writable item(s) applied'));
     expect(push.stdout as String, isNot(contains('FAIL')));
 
     final second = '${tmp.path}/second.json';

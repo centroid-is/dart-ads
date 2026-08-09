@@ -135,6 +135,29 @@ class SubscribeCommand extends BaseAdsCommand {
             ? Duration(milliseconds: _parseAnyInt(maxDelayOpt, 'max-delay'))
             : Duration.zero;
 
+        // Raw-path argument checks run BEFORE the connect: an incomplete or
+        // non-integer --group/--offset/--len must exit 2 without dialing —
+        // never masked by a transport error from the dial (the --name path
+        // has nothing to pre-validate; the symbol lookup needs the device).
+        int rawGroup = 0, rawOffset = 0, rawLen = 0;
+        if (!hasName) {
+          if (!hasGroup || !hasOffset) {
+            throw UsageException(
+              'a raw subscription needs both --group and --offset',
+              '',
+            );
+          }
+          if (lenOpt == null || lenOpt.isEmpty) {
+            throw UsageException(
+              'a raw --group/--offset subscription needs --len <bytes>',
+              '',
+            );
+          }
+          rawGroup = _parseAnyInt(groupOpt, 'group');
+          rawOffset = _parseAnyInt(offsetOpt, 'offset');
+          rawLen = _parseAnyInt(lenOpt, 'len');
+        }
+
         final session = await connectFromGlobals(globalResults!);
 
         // Single idempotent teardown, run on EVERY exit path (signal, done,
@@ -193,21 +216,9 @@ class SubscribeCommand extends BaseAdsCommand {
             offset = sym.indexOffset;
             length = sym.size;
           } else {
-            if (!hasGroup || !hasOffset) {
-              throw UsageException(
-                'a raw subscription needs both --group and --offset',
-                '',
-              );
-            }
-            if (lenOpt == null || lenOpt.isEmpty) {
-              throw UsageException(
-                'a raw --group/--offset subscription needs --len <bytes>',
-                '',
-              );
-            }
-            group = _parseAnyInt(groupOpt, 'group');
-            offset = _parseAnyInt(offsetOpt, 'offset');
-            length = _parseAnyInt(lenOpt, 'len');
+            group = rawGroup;
+            offset = rawOffset;
+            length = rawLen;
           }
 
           final stream = session.client.subscribe(

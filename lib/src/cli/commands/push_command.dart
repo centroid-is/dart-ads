@@ -28,20 +28,17 @@ import 'package:dart_ads/dart_ads.dart';
 import '../base_command.dart';
 import '../connection.dart';
 import '../exit_codes.dart';
+import '../snapshot_limits.dart';
 import '../value_parsing.dart';
 
 /// The snapshot schema this verb accepts (must match [PullCommand]'s writer).
-const String _schema = 'dart-ads/pull/1';
+const String _schema = snapshotSchema;
 
-/// Ceiling on snapshot item count — a hostile file cannot force an unbounded
-/// allocation or an oversized single sumWrite round-trip (threat T-8-09). Far
-/// above any realistic symbol table.
-const int _maxItems = 100000;
+/// Ceiling on snapshot item count (shared with pull — see snapshot_limits).
+const int _maxItems = snapshotMaxItems;
 
-/// Total-bytes cap across all items (aligned with the frame guard): one item
-/// with a lying huge `size` must not pass validation into a giant sumWrite
-/// (WR-04).
-const int _maxTotalBytes = 4 * 1024 * 1024;
+/// Total-bytes cap across all items (shared with pull — see snapshot_limits).
+const int _maxTotalBytes = snapshotMaxTotalBytes;
 
 /// One decoded, validated write intent parsed from a snapshot item.
 class _PushItem {
@@ -52,6 +49,10 @@ class _PushItem {
   final int indexOffset;
   final Uint8List data;
 }
+
+/// A parsed snapshot: the write intents, the snapshot's recorded target NetId
+/// text (empty when absent), and how many symbol entries carried no value.
+typedef _Snapshot = ({List<_PushItem> items, String target, int skipped});
 
 /// `ads push` — apply values from a pull JSON snapshot to the PLC.
 class PushCommand extends BaseAdsCommand {
@@ -67,6 +68,12 @@ class PushCommand extends BaseAdsCommand {
         'dry-run',
         help: 'List the intended writes without applying them.',
         negatable: false,
+      )
+      ..addFlag(
+        'force',
+        help: 'Apply the snapshot even when its recorded target NetId '
+            'differs from --target.',
+        negatable: false,
       );
   }
 
@@ -81,14 +88,40 @@ class PushCommand extends BaseAdsCommand {
         final results = argResults!;
         final inPath = (results['in'] as String?)?.trim();
         final dryRun = results['dry-run'] as bool;
+        final force = results['force'] as bool;
 
         if (inPath == null || inPath.isEmpty) {
           throw const FormatException('missing required --in <snapshot.json>');
         }
 
+        // File-size gate BEFORE the read: the item/byte caps inside the
+        // parser cannot help once a multi-gigabyte file has already been
+        // materialized as a String (threat T-8-09).
+        final inFile = File(inPath);
+        final fileBytes = inFile.lengthSync();
+        if (fileBytes > snapshotMaxFileBytes) {
+          throw FormatException(
+              'snapshot file is $fileBytes bytes, exceeding the '
+              '$snapshotMaxFileBytes-byte cap');
+        }
+
         // Parse + validate the untrusted file BEFORE any connect. A bad file
         // must exit 2 without dialing the PLC (threat T-8-02).
-        final items = _parseSnapshot(File(inPath).readAsStringSync());
+        final snapshot = _parseSnapshot(inFile.readAsStringSync());
+        final items = snapshot.items;
+
+        // Cross-PLC guard: a snapshot records the NetId it was pulled from;
+        // silently applying it to a DIFFERENT PLC is how a staging snapshot
+        // ends up in production. Refuse a mismatch unless --force.
+        final targetFlag = (globalResults!['target'] as String?)?.trim() ?? '';
+        if (!force &&
+            snapshot.target.isNotEmpty &&
+            targetFlag.isNotEmpty &&
+            snapshot.target != targetFlag) {
+          throw FormatException(
+              'snapshot was pulled from target ${snapshot.target} but --target '
+              'is $targetFlag; pass --force to apply it anyway');
+        }
 
         // --dry-run: list intended writes, touch nothing on the wire.
         if (dryRun) {
@@ -135,7 +168,11 @@ class PushCommand extends BaseAdsCommand {
                   '${adsErrorName(r.errorCode)}');
             }
           }
-          print('push: ${items.length - failures}/${items.length} applied');
+          final skippedNote = snapshot.skipped > 0
+              ? ' (${snapshot.skipped} symbol(s) skipped: no value)'
+              : '';
+          print('push: ${items.length - failures}/${items.length} '
+              'writable item(s) applied$skippedNote');
           // Any failed item -> non-zero, so a partial failure is never silent.
           return failures == 0 ? exitOk : exitAdsError;
         } finally {
@@ -151,7 +188,7 @@ class PushCommand extends BaseAdsCommand {
 /// missing/typewrong item field, a non-hex `value`, or a value longer than the
 /// item's declared `size`. Items with no `value` (a symbols-only pull, or a
 /// failed read item) are skipped — there is nothing to write.
-List<_PushItem> _parseSnapshot(String text) {
+_Snapshot _parseSnapshot(String text) {
   final Object? decoded;
   try {
     decoded = jsonDecode(text);
@@ -166,6 +203,9 @@ List<_PushItem> _parseSnapshot(String text) {
     throw FormatException(
         'snapshot schema must be "$_schema", got "${decoded['schema']}"');
   }
+  final target = decoded['target'] is String
+      ? (decoded['target'] as String).trim()
+      : '';
   final rawSymbols = decoded['symbols'];
   if (rawSymbols is! List) {
     throw const FormatException('snapshot "symbols" must be a list');
@@ -175,6 +215,7 @@ List<_PushItem> _parseSnapshot(String text) {
         'snapshot has ${rawSymbols.length} items, exceeding the $_maxItems cap');
   }
   var totalBytes = 0;
+  var skipped = 0;
 
   final out = <_PushItem>[];
   for (var i = 0; i < rawSymbols.length; i++) {
@@ -184,7 +225,10 @@ List<_PushItem> _parseSnapshot(String text) {
     }
     final rawValue = entry['value'];
     // Symbols-only or failed-read items carry no value: nothing to push.
-    if (rawValue == null) continue;
+    if (rawValue == null) {
+      skipped++;
+      continue;
+    }
     if (rawValue is! String) {
       throw FormatException('snapshot symbols[$i].value must be a hex string');
     }
@@ -194,6 +238,17 @@ List<_PushItem> _parseSnapshot(String text) {
     final offset = _requireInt(entry['indexOffset'], i, 'indexOffset');
     final size = _requireInt(entry['size'], i, 'size');
 
+    // Cheap length gate BEFORE parseHex allocates: the hex text itself bounds
+    // the byte count (2 chars/byte, minus the `0x` prefix pull emits), so an
+    // over-cap item is rejected without materializing its buffer (T-8-09).
+    final hexChars = rawValue.startsWith('0x') || rawValue.startsWith('0X')
+        ? rawValue.length - 2
+        : rawValue.length;
+    if (hexChars ~/ 2 > _maxTotalBytes - totalBytes) {
+      throw FormatException(
+          'snapshot exceeds the $_maxTotalBytes-byte total cap (WR-04)');
+    }
+
     // parseHex throws FormatException on any non-hex/odd input (-> exit 2).
     final data = parseHex(rawValue);
     if (data.length != size) {
@@ -201,13 +256,9 @@ List<_PushItem> _parseSnapshot(String text) {
           'bytes but the declared size is $size');
     }
     totalBytes += data.length;
-    if (totalBytes > _maxTotalBytes) {
-      throw FormatException(
-          'snapshot exceeds the $_maxTotalBytes-byte total cap (WR-04)');
-    }
     out.add(_PushItem(name, group, offset, data));
   }
-  return out;
+  return (items: out, target: target, skipped: skipped);
 }
 
 /// Reads a required non-negative u32 field from an untrusted item, throwing

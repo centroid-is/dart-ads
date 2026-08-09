@@ -30,7 +30,8 @@
 /// `indexGroup`/`indexOffset`/`size`/`value` are exactly what `push` needs to
 /// rebuild a `SumWriteRequest` per item, so a pull's output is a valid push
 /// input. A per-item read failure carries `ok: false` + a non-zero `error` and
-/// NO `value` key (a failed sumRead item emits zero data bytes, SUM-04).
+/// NO `value` key (a failed sumRead item's data slot is undefined and never
+/// surfaced, SUM-04).
 library;
 
 import 'dart:convert';
@@ -41,6 +42,8 @@ import 'package:dart_ads/dart_ads.dart';
 import '../base_command.dart';
 import '../connection.dart';
 import '../exit_codes.dart';
+import '../glob_match.dart';
+import '../snapshot_limits.dart';
 import '../value_parsing.dart';
 
 /// `ads pull` — snapshot PLC symbols (and optionally values) to a JSON file.
@@ -80,14 +83,46 @@ class PullCommand extends BaseAdsCommand {
         final filter = (results['filter'] as String?)?.trim();
         final target = (globalResults!['target'] as String?)?.trim() ?? '';
 
+        // An unwritable --out destination must fail BEFORE the connect and the
+        // full browse/sumRead round-trip (exit 2), not after paying for it.
+        // Only the parent directory is probed — the file itself is not touched,
+        // so a failure later never clobbers an existing snapshot.
+        if (outPath != null && outPath.isNotEmpty) {
+          final parent = File(outPath).parent;
+          if (!parent.existsSync()) {
+            throw FileSystemException(
+                'output directory does not exist', parent.path);
+          }
+        }
+
         final session = await connectFromGlobals(globalResults!);
         try {
           var symbols = await session.client.browseSymbols();
           if (filter != null && filter.isNotEmpty) {
-            final re = _globToRegExp(filter);
             symbols = symbols
-                .where((s) => re.hasMatch(s.name))
+                .where((s) => globMatch(filter, s.name))
                 .toList(growable: false);
+          }
+
+          // Symmetric caps with push (snapshot_limits.dart): never emit a
+          // snapshot push would refuse to load — that would silently break
+          // the lossless pull->push round-trip contract.
+          if (symbols.length > snapshotMaxItems) {
+            throw FormatException(
+                'symbol table has ${symbols.length} symbols, exceeding the '
+                '$snapshotMaxItems-item snapshot cap; narrow with --filter');
+          }
+          if (withValues) {
+            var totalBytes = 0;
+            for (final s in symbols) {
+              totalBytes += s.size;
+            }
+            if (totalBytes > snapshotMaxTotalBytes) {
+              throw FormatException(
+                  'symbol values total $totalBytes bytes, exceeding the '
+                  '$snapshotMaxTotalBytes-byte snapshot cap; narrow with '
+                  '--filter');
+            }
           }
 
           // Each symbol object starts as its metadata; --values overlays the
@@ -145,22 +180,4 @@ class PullCommand extends BaseAdsCommand {
 
 /// The snapshot schema tag written into (and validated by push against) the
 /// snapshot header.
-const String _schema = 'dart-ads/pull/1';
-
-/// Translates a simple `*`/`?` glob into a full-string-anchored [RegExp],
-/// mirroring `browse`'s glob rule so `--filter` behaves identically.
-RegExp _globToRegExp(String glob) {
-  final sb = StringBuffer('^');
-  for (final unit in glob.split('')) {
-    switch (unit) {
-      case '*':
-        sb.write('.*');
-      case '?':
-        sb.write('.');
-      default:
-        sb.write(RegExp.escape(unit));
-    }
-  }
-  sb.write(r'$');
-  return RegExp(sb.toString());
-}
+const String _schema = snapshotSchema;

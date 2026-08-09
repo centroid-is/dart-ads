@@ -23,6 +23,28 @@ library;
 import '../protocol/ads_error.dart';
 import '../protocol/ams_net_id.dart';
 
+/// Which routing failure an [AdsRoutingException] represents.
+///
+/// The ADS [AdsException.code] alone cannot discriminate: the direct-mode
+/// reverse-route timeout and the dial timeout share `0x0745`, yet callers
+/// (e.g. the CLI's exit-code mapping) must treat a failed DIAL as a transport
+/// failure and the others as ADS-level routing diagnostics.
+enum AdsRoutingKind {
+  /// `0x0007`: the target NetId has no local route-table entry.
+  missingRoute,
+
+  /// `0x0745` after a successful dial: the target silently dropped the reply —
+  /// the canonical missing-REVERSE-route symptom (ERR-02).
+  directTimeout,
+
+  /// `0x0745` before any request: the TCP connect itself timed out — the
+  /// endpoint is unreachable; a transport-family failure in ADS clothing.
+  dialTimeout,
+
+  /// Any other routing conflict (e.g. `0x0506` same-NetId endpoint conflict).
+  other,
+}
+
 /// An ADS routing failure carrying the offending [netId] and actionable
 /// [remediation] guidance, surfaced as an [AdsException] subtype.
 class AdsRoutingException extends AdsException {
@@ -35,7 +57,8 @@ class AdsRoutingException extends AdsException {
   /// text. Prefer the [AdsRoutingException.missingRoute] /
   /// [AdsRoutingException.directTimeout] named constructors for the two known
   /// cases.
-  AdsRoutingException(int code, this.netId, this.remediation)
+  AdsRoutingException(int code, this.netId, this.remediation,
+      {this.kind = AdsRoutingKind.other})
       : super(code, adsErrorName(code), remediation);
 
   /// The local missing-route case (`0x0007` `GLOBALERR_MISSING_ROUTE`): [netId]
@@ -46,6 +69,7 @@ class AdsRoutingException extends AdsException {
         netId,
         'no route to target NetId ${netId.dotted}; '
         'add one with addRoute(netId, host) before connecting',
+        kind: AdsRoutingKind.missingRoute,
       );
 
   /// The direct-mode ERR-02 case (`0x0745` `ADSERR_CLIENT_SYNCTIMEOUT`, 1861):
@@ -62,6 +86,7 @@ class AdsRoutingException extends AdsException {
         'back to source NetId ${netId.dotted}. Add a reverse route on the '
         'target PLC (TwinCAT route config or `adstool addroute`) and check the '
         'firewall / AMS port 48898 — never surface this as a bare timeout',
+        kind: AdsRoutingKind.directTimeout,
       );
 
   /// The dial-timeout case (`0x0745` `ADSERR_CLIENT_SYNCTIMEOUT`, 1861): the
@@ -83,6 +108,7 @@ class AdsRoutingException extends AdsException {
         'out after ${timeout.inMilliseconds} ms: the endpoint is unreachable. '
         'Check the host/IP, that the device is powered and on the network, '
         'and that no firewall is blocking AMS/TCP port $port',
+        kind: AdsRoutingKind.dialTimeout,
       );
 
   /// The AMS Net ID this routing failure concerns (the unrouted target for the
@@ -92,6 +118,10 @@ class AdsRoutingException extends AdsException {
 
   /// Actionable remediation guidance naming [netId] and how to fix the route.
   final String remediation;
+
+  /// Which routing failure this is (the shared `0x0745` code cannot tell the
+  /// dial timeout and the reverse-route timeout apart).
+  final AdsRoutingKind kind;
 
   @override
   String toString() =>

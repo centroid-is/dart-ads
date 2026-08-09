@@ -77,18 +77,22 @@ Future<AdsSession> connectFromGlobals(ArgResults globals) async {
     );
   }
 
-  // Bad NetId text surfaces as a FormatException -> exit 2.
-  final target = AmsNetId.parse(targetStr);
-  final timeout = Duration(milliseconds: timeoutMs);
-  final router = AmsRouter(defaultTimeout: timeout, connectTimeout: timeout);
+  // EVERY flag value is parsed before any resource is built, so a typo'd
+  // NetId is a usage error (exit 2) and never touches a router or socket.
+  // AmsNetId.parse throws MalformedFrameException — that family belongs to
+  // hostile DEVICE bytes (exit 1), so a bad FLAG value must be converted to
+  // the usage family here (threat T-8-02a).
+  final target = _parseNetIdFlag(targetStr, 'target');
+  final source = (sourceStr != null && sourceStr.isNotEmpty)
+      ? _parseNetIdFlag(sourceStr, 'source')
+      : null;
 
   // Source NetId policy (see AmsRouter: direct mode needs a non-zero source
   // BEFORE the first connect, so it cannot rely on the post-dial auto-derive).
-  if (sourceStr != null && sourceStr.isNotEmpty) {
-    router.setLocalAddress(AmsNetId.parse(sourceStr));
-  } else if (mode == 'direct') {
+  AmsNetId? localAddress = source;
+  if (localAddress == null && mode == 'direct') {
     if (_isDottedIpv4(host)) {
-      router.setLocalAddress(AmsNetId.fromIpv4(host));
+      localAddress = AmsNetId.fromIpv4(host);
     } else {
       throw UsageException(
         'direct mode needs a source NetId: pass --source <AmsNetId> '
@@ -96,6 +100,15 @@ Future<AdsSession> connectFromGlobals(ArgResults globals) async {
         '',
       );
     }
+  }
+
+  // Everything fallible above ran BEFORE the router was built, so no failure
+  // between here and a successful connect can leak anything but the router —
+  // and the catch below closes that.
+  final timeout = Duration(milliseconds: timeoutMs);
+  final router = AmsRouter(defaultTimeout: timeout, connectTimeout: timeout);
+  if (localAddress != null) {
+    router.setLocalAddress(localAddress);
   }
 
   final AdsClient client;
@@ -123,6 +136,17 @@ Future<AdsSession> connectFromGlobals(ArgResults globals) async {
   }
 
   return AdsSession(router, client);
+}
+
+/// Parses NetId flag value [raw] for `--`[flag], converting the codec's
+/// [MalformedFrameException] into a [UsageException] (→ exit 2): a typo'd flag
+/// value is operator error, never a device/protocol error (exit 1).
+AmsNetId _parseNetIdFlag(String raw, String flag) {
+  try {
+    return AmsNetId.parse(raw);
+  } on MalformedFrameException catch (e) {
+    throw UsageException('--$flag is not a valid AmsNetId: ${e.message}', '');
+  }
 }
 
 /// Parses global int option [name] from [globals], raising a [FormatException]

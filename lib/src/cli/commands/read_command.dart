@@ -47,7 +47,8 @@ class ReadCommand extends BaseAdsCommand {
       )
       ..addOption(
         'type',
-        help: 'Force a typed decode (bool|int16|dint|real|lreal|string|...).',
+        help: 'Force a typed decode '
+            '(bool|byte|sint|word|int|dword|dint|real|lreal|string|wstring).',
         valueHelp: 'type',
       )
       ..addFlag(
@@ -97,6 +98,57 @@ class ReadCommand extends BaseAdsCommand {
           );
         }
 
+        // EVERY argument-shaped check runs BEFORE the connect: a malformed
+        // request must exit 2 without dialing a PLC it can never use — and
+        // must never be masked by a transport error (exit 3) from the dial.
+        final hasType = typeOpt != null && typeOpt.isNotEmpty;
+        if (raw && hasType) {
+          throw UsageException(
+            '--raw and --type are contradictory: pick one output form',
+            '',
+          );
+        }
+        int rawGroup = 0, rawOffset = 0, rawLen = 0;
+        if (hasName) {
+          if (lenOpt != null && lenOpt.isNotEmpty) {
+            throw UsageException(
+              '--len applies only to a raw --group/--offset read '
+              '(a --name read sizes itself from the symbol)',
+              '',
+            );
+          }
+        } else {
+          if (!hasGroup || !hasOffset) {
+            throw UsageException(
+              'a raw read needs both --group and --offset',
+              '',
+            );
+          }
+          if (lenOpt == null || lenOpt.isEmpty) {
+            throw UsageException(
+              'a raw --group/--offset read needs --len <bytes>',
+              '',
+            );
+          }
+          if (hasType) {
+            throw UsageException(
+              '--type applies only to a --name read (raw reads print hex)',
+              '',
+            );
+          }
+          rawGroup = _parseAnyInt(groupOpt, 'group');
+          rawOffset = _parseAnyInt(offsetOpt, 'offset');
+          rawLen = _parseAnyInt(lenOpt, 'len');
+        }
+        if (hasType) {
+          final t = _normalizeType(typeOpt);
+          if (!_fixedTypeSizes.containsKey(t) &&
+              t != 'string' &&
+              t != 'wstring') {
+            throw FormatException('Unknown --type "$typeOpt"');
+          }
+        }
+
         final session = await connectFromGlobals(globalResults!);
         try {
           final client = session.client;
@@ -111,21 +163,9 @@ class ReadCommand extends BaseAdsCommand {
               asJson: asJson,
             );
           } else {
-            if (!hasGroup || !hasOffset) {
-              throw UsageException(
-                'a raw read needs both --group and --offset',
-                '',
-              );
-            }
-            if (lenOpt == null || lenOpt.isEmpty) {
-              throw UsageException(
-                'a raw --group/--offset read needs --len <bytes>',
-                '',
-              );
-            }
-            final group = _parseAnyInt(groupOpt, 'group');
-            final offset = _parseAnyInt(offsetOpt, 'offset');
-            final len = _parseAnyInt(lenOpt, 'len');
+            final group = rawGroup;
+            final offset = rawOffset;
+            final len = rawLen;
             final bytes = await client.read(
               indexGroup: group,
               indexOffset: offset,

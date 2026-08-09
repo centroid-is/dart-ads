@@ -42,7 +42,8 @@ class WriteCommand extends BaseAdsCommand {
       )
       ..addOption(
         'type',
-        help: 'Interpret --value with this type (bool|int16|dint|real|...).',
+        help: 'Interpret --value with this type '
+            '(bool|byte|sint|word|int|dword|dint|real|lreal|string|wstring).',
         valueHelp: 'type',
       )
       ..addOption(
@@ -108,6 +109,41 @@ class WriteCommand extends BaseAdsCommand {
             '',
           );
         }
+        if (hasRaw && typeOpt != null && typeOpt.isNotEmpty) {
+          throw UsageException(
+            '--raw and --type are contradictory: --raw bytes are written '
+            'verbatim (use --value with --type)',
+            '',
+          );
+        }
+
+        // EVERY argument-shaped check runs BEFORE the connect: bad hex, a
+        // missing --raw, or an incomplete group/offset pair must exit 2
+        // without dialing — never masked by a transport error from the dial.
+        Uint8List? rawData;
+        if (hasRaw) {
+          rawData = parseHex(rawOpt!);
+        }
+        int rawGroup = 0, rawOffset = 0;
+        if (!hasName) {
+          if (!hasGroup || !hasOffset) {
+            throw UsageException(
+              'a raw write needs both --group and --offset',
+              '',
+            );
+          }
+          // A typed write needs a symbol size, which the raw group/offset
+          // path lacks — require --raw here (use --name for typed writes).
+          if (!hasRaw) {
+            throw UsageException(
+              'a --group/--offset write needs --raw <hex> '
+                  '(typed writes need a symbol size; use --name)',
+              '',
+            );
+          }
+          rawGroup = _parseAnyInt(groupOpt, 'group');
+          rawOffset = _parseAnyInt(offsetOpt, 'offset');
+        }
 
         final session = await connectFromGlobals(globalResults!);
         try {
@@ -116,30 +152,28 @@ class WriteCommand extends BaseAdsCommand {
           final String target;
 
           if (hasName) {
-            data = hasRaw
-                ? parseHex(rawOpt!)
-                : await _encodeForName(client, nameOpt, typeOpt, valueOpt!);
+            if (rawData != null) {
+              // A by-name raw write still validates the byte count against
+              // the symbol's declared size — the typed path's no-truncation
+              // guarantee must hold on this branch too (a 1-byte --raw into a
+              // 4-byte DINT would otherwise reach the PLC unchecked).
+              final sym = await _resolveOrRaise(client, nameOpt);
+              if (rawData.length != sym.size) {
+                throw FormatException(
+                  '--raw is ${rawData.length} byte(s) but symbol '
+                  '"${sym.name}" is ${sym.size} byte(s)',
+                );
+              }
+              data = rawData;
+            } else {
+              data = await _encodeForName(client, nameOpt, typeOpt, valueOpt!);
+            }
             await client.writeByName(nameOpt, data);
             target = nameOpt;
           } else {
-            if (!hasGroup || !hasOffset) {
-              throw UsageException(
-                'a raw write needs both --group and --offset',
-                '',
-              );
-            }
-            // A typed write needs a symbol size, which the raw group/offset
-            // path lacks — require --raw here (use --name for typed writes).
-            if (!hasRaw) {
-              throw UsageException(
-                'a --group/--offset write needs --raw <hex> '
-                    '(typed writes need a symbol size; use --name)',
-                '',
-              );
-            }
-            final group = _parseAnyInt(groupOpt, 'group');
-            final offset = _parseAnyInt(offsetOpt, 'offset');
-            data = parseHex(rawOpt!);
+            final group = rawGroup;
+            final offset = rawOffset;
+            data = rawData!;
             await client.write(
               indexGroup: group,
               indexOffset: offset,
