@@ -152,6 +152,16 @@ export 'src/router/routing_exception.dart'
 export 'src/client/ads_client.dart' show AdsClient, SymbolUploadInfo;
 export 'src/client/ads_types.dart' show AdsStateInfo, DeviceInfo;
 
+/// The [ResilientAdsClient] (L7): the opt-in self-healing layer over the
+/// single-use [AmsConnection]/[AdsClient] stack. It owns a supervised reconnect
+/// loop (exponential backoff), exposes a [Stream] of [AdsConnectionState]
+/// transitions, auto-restores every active subscription on reconnect
+/// (re-resolving symbol handles), and offers an optional [ReconnectPolicy]
+/// heartbeat for dead-connection / PLC-restart detection. The low-level API is
+/// unchanged — this is a pure additive layer.
+export 'src/client/resilient_ads_client.dart'
+    show ResilientAdsClient, ReconnectPolicy, AdsConnectionState, AdsRedial;
+
 /// The RAII-style [AdsHandle] helper: a session-scoped wrapper that resolves a
 /// symbol handle, delegates typed/raw read/write to its [AdsClient], and
 /// auto-releases on `close()` (invalidating itself on a `0x710`/`0x711`

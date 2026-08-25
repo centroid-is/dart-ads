@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Resilient connections (auto-reconnect, subscription auto-restore, heartbeat)
+
+- New opt-in `ResilientAdsClient` (`lib/src/client/resilient_ads_client.dart`)
+  layered over the single-use `AmsConnection`/`AdsClient` stack — the low-level
+  API is unchanged. The caller keeps one stable reference across drops.
+- Supervised reconnect with exponential backoff (`ReconnectPolicy`:
+  `initialBackoff` / `maxBackoff` / `backoffMultiplier` / `maxAttempts`), and a
+  `Stream<AdsConnectionState>` (`connecting` / `connected` / `reconnecting` /
+  `closed`) plus `reconnectCount` / `isConnected` / `ready`.
+- Subscription auto-restore: `subscribe` (fixed index) and `subscribeByName`
+  (handle re-resolved each establish, for PLC restarts) return ONE stable
+  `Stream<AdsNotification>` that keeps delivering across reconnects.
+- Optional heartbeat (`readState` keepalive with a configurable interval +
+  failure threshold) that surfaces a silent half-open connection as loss and
+  re-arms on a PLC `STOP → RUN` restart.
+- Notification-disconnect contract made explicit: the low-level
+  `AdsClient.subscribe` stream fires `onError`(`AdsConnectionException`)
+  immediately followed by `onDone` on a drop (handlers must be idempotent); the
+  resilient stable stream terminates only on a permanent teardown.
+- New public surface via the barrel: `ResilientAdsClient`, `ReconnectPolicy`,
+  `AdsConnectionState`, `AdsRedial`. Fully covered under the 100% line + branch
+  gate; verified against a live TwinCAT PLC (connect → forced drop →
+  auto-reconnect → resume).
+
 ## 0.1.0
 
 ### Hardening pass (pre-release review round)

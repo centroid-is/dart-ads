@@ -595,10 +595,17 @@ class AdsClient {
   ///   * **Add failure.** An Add error surfaces to the listener via `addError`
   ///     (not as a leaked handle); no Delete is issued because none was acquired.
   ///
-  /// No auto-resubscribe (v2 RECON-01): a dead stream stays dead. On disconnect
-  /// the connection's fan-out error-closes this controller and invalidates the
-  /// handle locally, so a later stale-handle Delete against a reconnected session
-  /// is impossible (threat T-5-10).
+  /// Disconnect contract (make it explicit — RECON-05): when the underlying
+  /// connection drops, the fan-out delivers a SINGLE `onError`
+  /// ([AdsConnectionException]) IMMEDIATELY FOLLOWED BY `onDone` on this stream,
+  /// and the device-side handle is invalidated locally (so a later stale-handle
+  /// Delete against a reconnected session is impossible — threat T-5-10). A
+  /// listener that arms recovery must therefore be idempotent across that
+  /// error-then-done pair — do NOT re-arm from both `onError` and `onDone`, or
+  /// recovery double-fires. This is a low-level stream: it does NOT
+  /// auto-resubscribe (a dead stream stays dead). For a stream that transparently
+  /// survives drops (reconnect + re-arm, firing `onDone` only on a permanent
+  /// teardown), use `ResilientAdsClient.subscribe` / `subscribeByName`.
   Stream<AdsNotification> subscribe({
     required int indexGroup,
     required int indexOffset,
