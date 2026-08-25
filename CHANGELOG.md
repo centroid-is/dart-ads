@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Data-type (UDT) upload + structured decode
+
+- Read the data-type description table over ADS: `SYM_UPLOADINFO2` (`0xF00F`,
+  symbol AND data-type counts/sizes) + `SYM_DT_UPLOAD` (`0xF00E`). New index-group
+  constants `AdsIndexGroup.symbolDtUpload` / `symbolUploadInfo2` and the
+  `ADST_*` id table `AdsDataTypeId`.
+- New pure, socket-free parser `parseDataTypeBlob` (`lib/src/protocol/datatypes.dart`)
+  mirroring the Beckhoff `AdsDatatypeEntry` layout byte-for-byte (42-byte header,
+  length-prefixed name/type/comment, array-dimension info, recursive struct-field
+  sub-items; advance-by-`entryLength` past trailers), with the same
+  hostile-input hardening as the symbol parser (`MalformedFrameException`, never
+  `RangeError`).
+- New resolved type model `AdsType` (`AdsScalarType` / `AdsStructType` /
+  `AdsArrayType`, with `AdsStructField` / `AdsArrayDim`) and an `AdsTypeRegistry`
+  that resolves a symbol's declared type name into an `AdsType` and structurally
+  `decode`s raw value bytes into a `Map` (struct) / `List` (array, incl.
+  multi-dimensional) / scalar — and `encode`s the inverse.
+- New client API: `AdsClient.uploadInfo2()`, `AdsClient.uploadDataTypes()` →
+  `AdsTypeRegistry`, and `AdsClient.readValueByName()` → a structured value.
+- Verified against a live TwinCAT/BSD PLC: decodes `GVL_Test.TestStruct`
+  (`ST_TestStruct`) and `GVL_Test.TestArray` (`ARRAY [0..9] OF DINT`); a unit
+  test parses a captured data-type blob fixture with no hardware.
+
 ## 0.1.0
 
 ### Hardening pass (pre-release review round)

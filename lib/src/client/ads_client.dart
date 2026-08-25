@@ -30,6 +30,7 @@ import '../protocol/ads_error.dart';
 import '../protocol/ams_net_id.dart';
 import '../protocol/commands.dart';
 import '../protocol/constants.dart';
+import '../protocol/datatypes.dart';
 import '../protocol/exceptions.dart';
 import '../protocol/notifications.dart';
 import '../protocol/range_check.dart';
@@ -41,6 +42,16 @@ import 'ads_types.dart';
 /// The `{nSymbols, nSymSize}` header a SYM_UPLOADINFO (0xF00C) read returns —
 /// the symbol count and the total byte size of the SYM_UPLOAD (0xF00B) blob.
 typedef SymbolUploadInfo = ({int symbolCount, int symbolSize});
+
+/// The SYM_UPLOADINFO2 (0xF00F) header: the symbol count/size AND the data-type
+/// count/size — the counts/sizes needed to read and parse the SYM_DT_UPLOAD
+/// (0xF00E) data-type blob.
+typedef SymbolUploadInfo2 = ({
+  int symbolCount,
+  int symbolSize,
+  int dataTypeCount,
+  int dataTypeSize,
+});
 
 /// An idiomatic async client for the six core ADS commands over a single
 /// [AmsConnection].
@@ -303,6 +314,124 @@ class AdsClient {
       timeout: timeout,
     );
     return parseSymbolBlob(blob, info.symbolCount);
+  }
+
+  // -------------------------------------------------------------------------
+  // Data-type (UDT) upload + structured decode
+  // -------------------------------------------------------------------------
+
+  /// The byte size of the full `AdsSymbolUploadInfo2` struct SYM_UPLOADINFO2
+  /// (0xF00F) returns: six u32 — `nSymbols`, `nSymSize`, `nDatatypes`,
+  /// `nDatatypeSize`, `nMaxDynSymbols`, `nUsedDynSymbols`. TwinCAT validates the
+  /// requested length against the whole struct (a short read is rejected with
+  /// `0x0705 ADSERR_DEVICE_INVALIDSIZE`), so the full 24 bytes must be read even
+  /// though only the first four fields are used.
+  static const int _uploadInfo2Bytes = 24;
+
+  /// A defensive ceiling on the SYM_DT_UPLOAD blob size before allocating a read
+  /// buffer for a device-controlled length (mirrors [_maxSymbolBlobBytes]).
+  static const int _maxDataTypeBlobBytes = 32 * 1024 * 1024;
+
+  /// Reads the SYM_UPLOADINFO2 (0xF00F) header: the symbol count/size AND the
+  /// data-type count/size in a single read.
+  Future<SymbolUploadInfo2> uploadInfo2({Duration? timeout}) async {
+    final raw = await read(
+      indexGroup: AdsIndexGroup.symbolUploadInfo2,
+      indexOffset: 0,
+      length: _uploadInfo2Bytes,
+      timeout: timeout,
+    );
+    if (raw.length < _uploadInfo2Bytes) {
+      throw MalformedFrameException(
+        'SYM_UPLOADINFO2 returned ${raw.length} bytes, expected at least '
+        '$_uploadInfo2Bytes',
+        length: _uploadInfo2Bytes,
+        offset: 0,
+      );
+    }
+    final bd = ByteData.sublistView(raw);
+    return (
+      symbolCount: bd.getUint32(0, Endian.little),
+      symbolSize: bd.getUint32(4, Endian.little),
+      dataTypeCount: bd.getUint32(8, Endian.little),
+      dataTypeSize: bd.getUint32(12, Endian.little),
+    );
+  }
+
+  /// Uploads the device's data-type (UDT) table: SYM_UPLOADINFO2 (0xF00F) for
+  /// the count/size, then a SYM_DT_UPLOAD (0xF00E) read of `nDatatypeSize`
+  /// bytes, parsed into an [AdsTypeRegistry] by the pure [parseDataTypeBlob].
+  ///
+  /// The registry resolves a symbol's declared type name (e.g. `ST_TestStruct`,
+  /// `ARRAY [0..9] OF DINT`) into an [AdsType] that [AdsTypeRegistry.decode]
+  /// turns raw value bytes into a structured Dart value. Pass the returned
+  /// registry to [readValueByName] to avoid re-uploading per read.
+  ///
+  /// `nDatatypeSize` is sanity-capped against [_maxDataTypeBlobBytes] BEFORE
+  /// allocating the read buffer; an out-of-range value throws
+  /// [MalformedFrameException]. An empty table returns an empty registry with no
+  /// second read.
+  Future<AdsTypeRegistry> uploadDataTypes({Duration? timeout}) async {
+    final info = await uploadInfo2(timeout: timeout);
+    final size = info.dataTypeSize;
+    if (size < 0 || size > _maxDataTypeBlobBytes) {
+      throw MalformedFrameException(
+        'SYM_UPLOADINFO2 declares nDatatypeSize $size, outside the sane range '
+        '[0, $_maxDataTypeBlobBytes]',
+        length: size,
+        offset: 0,
+      );
+    }
+    if (size == 0) {
+      return AdsTypeRegistry.build(const <AdsDataTypeEntry>[]);
+    }
+    final blob = await read(
+      indexGroup: AdsIndexGroup.symbolDtUpload,
+      indexOffset: 0,
+      length: size,
+      timeout: timeout,
+    );
+    return AdsTypeRegistry.fromBlob(blob, info.dataTypeCount);
+  }
+
+  /// Reads the symbol [name] and returns a STRUCTURED Dart value, resolving its
+  /// declared type through the data-type [registry] (a `Map<String, Object?>`
+  /// for a struct, a `List<Object?>` for an array, a scalar otherwise).
+  ///
+  /// Resolution steps: find [name] in the symbol table (its declared `typeName`
+  /// and byte `size`), look that type up in [registry], read the symbol's raw
+  /// bytes, then [AdsTypeRegistry.decode] them. When [registry] / [symbols] are
+  /// omitted they are uploaded on demand — pass them in to avoid re-uploading on
+  /// every call. When the symbol's type is not in the registry the RAW
+  /// `Uint8List` is returned unchanged (an unknown type is never force-decoded).
+  ///
+  /// Throws [AdsException] (`0x0710` `ADSERR_DEVICE_SYMBOLNOTFOUND`) when [name]
+  /// is not a known symbol. Symbol-name matching is case-insensitive (TwinCAT
+  /// symbol names are).
+  Future<Object?> readValueByName(
+    String name, {
+    AdsTypeRegistry? registry,
+    List<AdsSymbolInfo>? symbols,
+    Duration? timeout,
+  }) async {
+    final syms = symbols ?? await browseSymbols(timeout: timeout);
+    final lower = name.toLowerCase();
+    AdsSymbolInfo? symbol;
+    for (final s in syms) {
+      if (s.name.toLowerCase() == lower) {
+        symbol = s;
+        break;
+      }
+    }
+    if (symbol == null) {
+      // 0x710 ADSERR_DEVICE_SYMBOLNOTFOUND — same code the device raises.
+      throw AdsException.fromCode(0x710);
+    }
+    final reg = registry ?? await uploadDataTypes(timeout: timeout);
+    final raw = await readByName(name, symbol.size, timeout: timeout);
+    final type = reg.lookup(symbol.typeName);
+    if (type == null) return raw;
+    return reg.decode(type, raw);
   }
 
   // -------------------------------------------------------------------------
