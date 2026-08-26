@@ -310,7 +310,10 @@ void main() {
         redial: dialer.dial,
         // A sleep that never completes on its own — only close can end it.
         delay: (d) => gate.future,
-        policy: const ReconnectPolicy(initialBackoff: Duration(seconds: 30)),
+        policy: const ReconnectPolicy(
+          initialBackoff: Duration(seconds: 30),
+          maxBackoff: Duration(seconds: 30),
+        ),
       );
       unawaited(rc.start().catchError((_) {}));
       await until(() => rc.state == AdsConnectionState.reconnecting);
@@ -329,7 +332,8 @@ void main() {
         delay: _instant,
         policy: const ReconnectPolicy(maxAttempts: 3),
       );
-      await expectLater(rc.start(), throwsA(isA<StateError>()));
+      await expectLater(
+          rc.start(), throwsA(isA<AdsReconnectGaveUpException>()));
       expect(rc.state, AdsConnectionState.closed);
       // Idempotent close after a give-up.
       await rc.close();
@@ -467,6 +471,285 @@ void main() {
       await router.close();
     });
   });
+
+  group('review findings', () {
+    // F1 (critical): close() during an in-flight dial deadlocked forever when
+    // the dial then SUCCEEDED — the supervisor never re-checked `_closing`
+    // after _redial(), armed the fresh session, emitted `connected` AFTER
+    // close, and parked on a loss signal nothing would ever complete.
+    test(
+        'F1: close() during an in-flight dial that then succeeds completes '
+        'and discards the fresh connection', () async {
+      final gate = Completer<void>();
+      final dialer = _Dialer(source, target)..holdDial = gate;
+      final states = <AdsConnectionState>[];
+      final rc = ResilientAdsClient(redial: dialer.dial, delay: _instant);
+      rc.states.listen(states.add);
+      unawaited(rc.start().catchError((_) {}));
+      await pump(); // the supervisor is now parked inside _redial()
+
+      var closed = false;
+      unawaited(rc.close().then((_) => closed = true));
+      await pump(); // close() is now parked awaiting the supervisor
+
+      gate.complete(); // the in-flight dial now SUCCEEDS
+      await until(() => closed); // close() must still complete (no deadlock)
+      expect(rc.state, AdsConnectionState.closed);
+      // No `connected` state may ever surface after close() was called.
+      expect(states, isNot(contains(AdsConnectionState.connected)));
+      // The freshly-dialed session was torn down, not leaked.
+      expect(dialer.plcs, hasLength(1));
+      expect(dialer.current.isClosed, isTrue);
+    });
+
+    // F2 (major): reconnect-budget exhaustion left the stable subscription
+    // streams (and the states stream) silently open forever, violating the
+    // documented contract that a permanent teardown fires onError/onDone.
+    test(
+        'F2: budget exhaustion errors + closes stable streams, closes states, '
+        'and rejects ready with the typed give-up error', () async {
+      final dialer = _Dialer(source, target)..failNext = 100;
+      final rc = ResilientAdsClient(
+        redial: dialer.dial,
+        delay: _instant,
+        policy: const ReconnectPolicy(maxAttempts: 2),
+      );
+      final states = <AdsConnectionState>[];
+      var statesDone = false;
+      rc.states.listen(states.add, onDone: () => statesDone = true);
+      final errors = <Object>[];
+      var done = false;
+      rc.subscribeByName('GVL.X', length: 4).listen(
+            (_) {},
+            onError: errors.add,
+            onDone: () => done = true,
+          );
+
+      final ready = rc.start();
+      await until(() => done); // the stable stream must terminate on give-up
+      expect(errors, hasLength(1));
+      expect(errors.single, isA<AdsReconnectGaveUpException>());
+      expect(errors.single.toString(), contains('gave up'));
+      await until(() => statesDone); // states emits closed, then closes
+      expect(states, [
+        AdsConnectionState.reconnecting,
+        AdsConnectionState.closed,
+      ]);
+      await expectLater(ready, throwsA(isA<AdsReconnectGaveUpException>()));
+    });
+
+    // F2 companion: a give-up AFTER a good session (armed subs, then a drop,
+    // then the budget exhausts) must cancel the armed inner subscriptions and
+    // still deliver the onError/onDone teardown to the stable stream.
+    test('F2: give-up after a lost session errors the armed stable stream',
+        () async {
+      final dialer = _Dialer(source, target);
+      final rc = ResilientAdsClient(
+        redial: dialer.dial,
+        delay: _instant,
+        policy: const ReconnectPolicy(maxAttempts: 1),
+      );
+      await rc.start();
+      final errors = <Object>[];
+      var done = false;
+      rc.subscribeByName('GVL.X', length: 4).listen(
+            (_) {},
+            onError: errors.add,
+            onDone: () => done = true,
+          );
+      await until(() => dialer.current.lastNotifHandle != null);
+      await pump();
+
+      dialer.failNext = 1; // the single post-drop redial fails => give up
+      dialer.current.drop();
+      await until(() => done);
+      expect(errors.single, isA<AdsReconnectGaveUpException>());
+      expect(rc.state, AdsConnectionState.closed);
+      await rc.close(); // still idempotent after a give-up
+    });
+
+    // F3 (major): close() awaited done-event DELIVERY on listened stable
+    // controllers — a paused listener buffers the done event forever, hanging
+    // close(). close() must complete deterministically regardless of consumer
+    // pause state.
+    test('F3: close() completes while a stable-stream listener is paused',
+        () async {
+      final dialer = _Dialer(source, target);
+      final rc = ResilientAdsClient(redial: dialer.dial, delay: _instant);
+      await rc.start();
+      final sub = rc
+          .subscribe(indexGroup: 0x4020, indexOffset: 0, length: 4)
+          .listen((_) {});
+      await until(() => dialer.current.lastNotifHandle != null);
+
+      sub.pause(); // the done event can no longer be delivered
+      var closed = false;
+      unawaited(rc.close().then((_) => closed = true));
+      await until(() => closed); // close() must not hang on delivery
+      expect(rc.state, AdsConnectionState.closed);
+      await sub.cancel();
+    });
+
+    // F4 (major): a subscribe issued during the re-arm window (after _armAll
+    // snapshotted `_subs`, before the connected state) was armed by NOBODY —
+    // silently dormant until the NEXT drop. It must be armed in THIS session.
+    test('F4: a sub registered during the re-arm window is armed this session',
+        () async {
+      final dialer = _Dialer(source, target);
+      final rc = ResilientAdsClient(redial: dialer.dial, delay: _instant);
+      await rc.start();
+      rc.subscribeByName('GVL.A', length: 4).listen((_) {});
+      await until(() => dialer.current.lastNotifHandle != null);
+
+      // The next session holds handle-by-name responses so _armAll parks
+      // mid-arm (re-arming GVL.A) — the re-arm window, held open.
+      dialer.holdHandlesNext = true;
+      dialer.current.drop();
+      await until(() => dialer.plcs.length == 2);
+      final plc = dialer.current;
+      await until(() => plc.pendingHandleResponses > 0);
+
+      // Subscribe WHILE the re-arm loop is parked: not in its snapshot, and
+      // the state is still `reconnecting`, so the arm-now path skips it too.
+      final eventsB = <int>[];
+      rc
+          .subscribeByName('GVL.B', length: 4)
+          .listen((n) => eventsB.add(n.data[0]));
+
+      // Release the window; answer subsequent handle requests immediately.
+      plc.holdHandles = false;
+      plc.releaseHandles();
+      await until(() => rc.isConnected);
+
+      // GVL.B must deliver in THIS session — no further drop is allowed.
+      await _deliverAfterRearm(dialer, () => eventsB.contains(5),
+          push: () => plc.pushSample(5));
+      expect(eventsB, contains(5));
+      expect(dialer.plcs, hasLength(2)); // no extra reconnect was needed
+      await rc.close();
+    });
+
+    // F5 (minor): attempt++ ran after EVERY session end, including one that
+    // connected and later dropped — so with maxAttempts=1 a drop after a good
+    // session gave up with ZERO redials. Only failed DIALS consume the budget.
+    test('F5: a drop after a successful session does not consume the budget',
+        () async {
+      final dialer = _Dialer(source, target);
+      final rc = ResilientAdsClient(
+        redial: dialer.dial,
+        delay: _instant,
+        policy: const ReconnectPolicy(maxAttempts: 1),
+      );
+      await rc.start();
+      dialer.current.drop();
+      // The next dial succeeds, so the client must recover — not give up.
+      await until(() => rc.reconnectCount == 1);
+      expect(rc.isConnected, isTrue);
+      await rc.close();
+    });
+
+    // F6 (minor): subscribeByName resolved a symbol handle every establish but
+    // never released it — a live-session consumer cancel (and a clean close)
+    // must release the handle best-effort.
+    test(
+        'F6: cancelling a by-name sub on a live session releases its handle; '
+        'a failing release never throws', () async {
+      final dialer = _Dialer(source, target);
+      final rc = ResilientAdsClient(redial: dialer.dial, delay: _instant);
+      await rc.start();
+      final sub = rc.subscribeByName('GVL.X', length: 4).listen((_) {});
+      await until(() => dialer.current.lastNotifHandle != null);
+      await pump();
+
+      await sub.cancel();
+      await until(() => dialer.current.releasedHandles.isNotEmpty);
+      expect(dialer.current.releasedHandles, [1000]); // the resolved handle
+
+      // A second sub whose release FAILS on the wire: cancel must not throw.
+      dialer.current.releaseFails = true;
+      final prevNotif = dialer.current.lastNotifHandle;
+      final sub2 = rc.subscribeByName('GVL.Y', length: 4).listen((_) {});
+      await until(() => dialer.current.lastNotifHandle != prevNotif);
+      await pump();
+      await sub2.cancel(); // AMS error on release — swallowed, no throw
+      dialer.current.releaseFails = false;
+      await rc.close();
+    });
+
+    test(
+        'F6: close() on a live session releases handles; drop-then-close '
+        'skips the release and never throws', () async {
+      final dialer = _Dialer(source, target);
+      final rc = ResilientAdsClient(redial: dialer.dial, delay: _instant);
+      await rc.start();
+      rc.subscribeByName('GVL.X', length: 4).listen((_) {});
+      await until(() => dialer.current.lastNotifHandle != null);
+      await pump();
+      await rc.close();
+      expect(dialer.current.releasedHandles, [1000]);
+
+      // Drop-then-close: the dead connection makes the release a silent no-op.
+      final dialer2 = _Dialer(source, target);
+      final rc2 = ResilientAdsClient(
+        redial: dialer2.dial,
+        // Small real delay so the retry loop stays calm until we close.
+        delay: (d) => Future<void>.delayed(const Duration(milliseconds: 1)),
+      );
+      await rc2.start();
+      rc2.subscribeByName('GVL.X', length: 4).listen((_) {});
+      await until(() => dialer2.current.lastNotifHandle != null);
+      final plc = dialer2.current;
+      dialer2.failNext = 1000000; // keep the supervisor down after the drop
+      plc.drop();
+      await until(() => rc2.state == AdsConnectionState.reconnecting);
+      await rc2.close(); // must neither throw nor hang
+      expect(plc.releasedHandles, isEmpty);
+      expect(rc2.state, AdsConnectionState.closed);
+    });
+
+    // Extra (from review): start() after close() ran the supervisor's final
+    // _setState(closed) against an already-closed states controller, throwing
+    // into the unobserved supervisor future.
+    test('extra: start() after close() stays closed without an async throw',
+        () async {
+      final dialer = _Dialer(source, target);
+      final rc = ResilientAdsClient(redial: dialer.dial, delay: _instant);
+      await rc.close(); // close before start: states is closed, ready rejected
+      await expectLater(rc.start(), throwsA(isA<StateError>()));
+      expect(rc.state, AdsConnectionState.closed);
+      expect(dialer.plcs, isEmpty); // no dial was ever attempted
+    });
+
+    // Extra (from review): invalid ReconnectPolicy tuning is rejected when the
+    // client is constructed (Duration comparisons cannot be const asserts).
+    test('extra: invalid ReconnectPolicy tuning throws ArgumentError', () {
+      final dialer = _Dialer(source, target);
+      ResilientAdsClient build(ReconnectPolicy policy) =>
+          ResilientAdsClient(redial: dialer.dial, policy: policy);
+
+      expect(
+        () => build(const ReconnectPolicy(backoffMultiplier: 0.5)),
+        throwsArgumentError,
+      );
+      expect(
+        () => build(const ReconnectPolicy(initialBackoff: Duration.zero)),
+        throwsArgumentError,
+      );
+      expect(
+        () => build(const ReconnectPolicy(
+          initialBackoff: Duration(seconds: 5),
+          maxBackoff: Duration(seconds: 1),
+        )),
+        throwsArgumentError,
+      );
+      expect(
+        () => build(const ReconnectPolicy(heartbeatInterval: Duration.zero)),
+        throwsArgumentError,
+      );
+      // The defaults are valid.
+      expect(build(const ReconnectPolicy()), isA<ResilientAdsClient>());
+    });
+  });
 }
 
 /// A backoff clock that returns immediately (no real waiting).
@@ -506,6 +789,10 @@ class _Dialer {
   final AmsAddr target;
   final List<_MockPlc> plcs = <_MockPlc>[];
 
+  /// When set, the next dial parks on this completer before proceeding
+  /// (simulating a slow in-flight connect).
+  Completer<void>? holdDial;
+
   /// Number of upcoming dials that throw (simulating connect refusal).
   int failNext = 0;
 
@@ -518,6 +805,11 @@ class _Dialer {
   _MockPlc get current => plcs.last;
 
   Future<AdsClient> dial() async {
+    final hold = holdDial;
+    holdDial = null;
+    if (hold != null) {
+      await hold.future;
+    }
     if (failNext > 0) {
       failNext--;
       throw const AdsConnectionException('connect refused');
@@ -551,11 +843,21 @@ class _MockPlc implements AdsTransport {
   /// The most recent AddDeviceNotification handle (the 0x08 demux key).
   int? lastNotifHandle;
 
+  /// Every symbol handle released via SYM_RELEASEHND (Write 0xF006), in order.
+  final List<int> releasedHandles = <int>[];
+
+  /// Whether the peer socket was closed (transport-level teardown observed).
+  bool get isClosed => _closed;
+
   /// When set, readState answers with a non-zero AMS error (heartbeat failure).
   bool readStateFails = false;
 
   /// When set, handle-by-name answers with a non-zero AMS error (arm failure).
   bool handleByNameFails = false;
+
+  /// When set, SYM_RELEASEHND answers with a non-zero AMS error (the release
+  /// itself fails — must stay best-effort on the client side).
+  bool releaseFails = false;
 
   /// The run state reported by readState.
   AdsState state = AdsState.run;
@@ -590,7 +892,9 @@ class _MockPlc implements AdsTransport {
       ByteData.sublistView(frame),
       AmsTcpHeader.byteLength,
     );
-    _respond(header.commandId, header.invokeId);
+    final payload = Uint8List.sublistView(
+        frame, AmsTcpHeader.byteLength + AmsHeader.byteLength);
+    _respond(header.commandId, header.invokeId, payload);
   }
 
   @override
@@ -629,8 +933,15 @@ class _MockPlc implements AdsTransport {
     _feed(AdsCommandId.deviceNotification, 0, 0, payload);
   }
 
-  void _respond(int commandId, int invokeId) {
+  void _respond(int commandId, int invokeId, Uint8List request) {
     switch (commandId) {
+      case AdsCommandId.write: // SYM_RELEASEHND (handle release) or plain write
+        final bd = ByteData.sublistView(request);
+        if (bd.getUint32(0, Endian.little) ==
+            AdsIndexGroup.symbolReleaseHandle) {
+          releasedHandles.add(bd.getUint32(12, Endian.little));
+        }
+        _feed(commandId, invokeId, releaseFails ? 0x0007 : 0, Uint8List(4));
       case AdsCommandId.readState:
         final err = readStateFails ? 0x0007 : 0;
         final payload = Uint8List(8);

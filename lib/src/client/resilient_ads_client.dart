@@ -19,9 +19,12 @@
 ///     re-establish the underlying subscription is re-armed (re-resolving the
 ///     symbol handle for a name subscription, since a PLC restart invalidates
 ///     handles) and piped back into the same stable stream (gap 2). That stable
-///     stream fires `onError`/`onDone` ONLY on a permanent teardown ([close] or
-///     the consumer cancelling), never on a transient drop — so a handler never
-///     double-fires recovery (gap 5).
+///     stream fires `onError`/`onDone` ONLY on a permanent teardown — [close],
+///     the consumer cancelling, or the reconnect budget giving up (which errors
+///     every stream with [AdsReconnectGaveUpException] before closing it) —
+///     never on a transient drop, so a handler never double-fires recovery
+///     (gap 5). A name subscription's resolved symbol handle is released
+///     best-effort when the consumer cancels or [close] runs on a live session.
 ///   * **Heartbeat.** An optional keepalive ([ReconnectPolicy.heartbeatInterval])
 ///     periodically polls `readState`; repeated failures surface a silent
 ///     half-open connection as loss ahead of any per-request timeout, and a
@@ -68,6 +71,13 @@ class ReconnectPolicy {
   /// The backoff grows geometrically: `initialBackoff`, `initialBackoff *
   /// backoffMultiplier`, … capped at [maxBackoff], and resets to
   /// [initialBackoff] after every successful (re)establish.
+  ///
+  /// The tuning is validated when a [ResilientAdsClient] is constructed with
+  /// it (kept out of this const constructor because `Duration` comparisons are
+  /// not const-evaluable): the backoff delays must be positive with
+  /// `maxBackoff >= initialBackoff`, [backoffMultiplier] must be >= 1, and
+  /// [heartbeatInterval] (when set) must be positive — [ArgumentError]
+  /// otherwise.
   const ReconnectPolicy({
     this.initialBackoff = const Duration(milliseconds: 500),
     this.maxBackoff = const Duration(seconds: 10),
@@ -90,7 +100,9 @@ class ReconnectPolicy {
 
   /// The number of CONSECUTIVE failed dials that gives up (moving to
   /// [AdsConnectionState.closed]); `null` retries forever. The counter resets to
-  /// zero on every successful establish.
+  /// zero on every successful establish — losing an established session is NOT
+  /// a failed dial, so a post-drop reconnect cycle gets the full budget of
+  /// redials.
   final int? maxAttempts;
 
   /// How often the heartbeat polls `readState`; `null` disables the heartbeat
@@ -106,6 +118,23 @@ class ReconnectPolicy {
 
 /// Dials a fresh, connected [AdsClient]. Called once per (re)connect attempt.
 typedef AdsRedial = Future<AdsClient> Function();
+
+/// The permanent give-up error: the reconnect budget
+/// ([ReconnectPolicy.maxAttempts]) was exhausted, so the [ResilientAdsClient]
+/// moved to [AdsConnectionState.closed] for good.
+///
+/// It surfaces on every open end of the client at once: [ResilientAdsClient.ready]
+/// rejects with it (if the first connect never succeeded), and every stable
+/// subscription stream fires it as `onError` immediately before its `onDone` —
+/// the documented permanent-teardown contract, so consumers are never left
+/// listening to a stream that will silently stay quiet forever.
+class AdsReconnectGaveUpException extends AdsConnectionException {
+  /// Creates a give-up error with a human-readable [message].
+  const AdsReconnectGaveUpException(super.message);
+
+  @override
+  String toString() => 'AdsReconnectGaveUpException: $message';
+}
 
 /// Sleeps for [duration]; the injectable backoff clock (test seam).
 typedef _Delay = Future<void> Function(Duration duration);
@@ -147,6 +176,18 @@ class _ResilientSub {
 
   /// The current session's underlying subscription, or null when dormant.
   StreamSubscription<AdsNotification>? inner;
+
+  /// The session (client) an arm was last attempted against — the double-arm
+  /// guard: [ResilientAdsClient._armAll]'s catch-up loop and the arm-now path
+  /// in [ResilientAdsClient._register] never both arm the same sub against the
+  /// same session.
+  AdsClient? armAttemptedOn;
+
+  /// The symbol handle resolved for a name subscription in the CURRENT session,
+  /// or null (fixed-index sub, or dormant). Released best-effort on consumer
+  /// cancel / clean close while the session is live; cleared on session loss
+  /// (a handle dies with its session).
+  int? symbolHandle;
 
   /// False once the consumer cancels — a cancelled sub is never re-armed.
   bool active = true;
@@ -190,6 +231,9 @@ class ResilientAdsClient {
   ///
   /// [onEvent], when supplied, receives human-readable lifecycle log lines
   /// (connects, losses, backoff, per-subscription re-arm failures).
+  ///
+  /// Throws [ArgumentError] if [policy] carries invalid tuning (non-positive
+  /// delays, `maxBackoff < initialBackoff`, or `backoffMultiplier < 1`).
   ResilientAdsClient({
     required AdsRedial redial,
     this.policy = const ReconnectPolicy(),
@@ -200,7 +244,25 @@ class ResilientAdsClient {
   })  : _redial = redial,
         _onEvent = onEvent,
         _delay = delay ?? _defaultDelay,
-        _scheduleHeartbeat = heartbeatScheduler ?? _defaultHeartbeatScheduler;
+        _scheduleHeartbeat = heartbeatScheduler ?? _defaultHeartbeatScheduler {
+    if (policy.initialBackoff <= Duration.zero) {
+      throw ArgumentError.value('${policy.initialBackoff}',
+          'policy.initialBackoff', 'must be positive');
+    }
+    if (policy.maxBackoff < policy.initialBackoff) {
+      throw ArgumentError.value('${policy.maxBackoff}', 'policy.maxBackoff',
+          'must be >= initialBackoff');
+    }
+    if (policy.backoffMultiplier < 1) {
+      throw ArgumentError.value(
+          policy.backoffMultiplier, 'policy.backoffMultiplier', 'must be >= 1');
+    }
+    final interval = policy.heartbeatInterval;
+    if (interval != null && interval <= Duration.zero) {
+      throw ArgumentError.value(
+          '$interval', 'policy.heartbeatInterval', 'must be positive');
+    }
+  }
 
   /// Builds a resilient client that dials [targetNetId] on [amsPort] through
   /// [router] using transport [mode] — the common case.
@@ -267,9 +329,10 @@ class ResilientAdsClient {
   /// The number of active (uncancelled) auto-restored subscriptions.
   int get subscriptionCount => _subs.length;
 
-  /// Completes when the first session is established. Rejects with a
-  /// [StateError] if the reconnect budget is exhausted (or [close] is called)
-  /// before the first connect ever succeeds. [start] returns this future.
+  /// Completes when the first session is established. Rejects with an
+  /// [AdsReconnectGaveUpException] if the reconnect budget is exhausted — or
+  /// with a [StateError] if [close] is called — before the first connect ever
+  /// succeeds. [start] returns this future.
   Future<void> get ready => _ready.future;
 
   /// The current live [AdsClient].
@@ -338,7 +401,10 @@ class ResilientAdsClient {
   /// On every (re)establish the symbol handle is re-resolved (via
   /// `getHandleByName`) and the subscription re-armed against it, so a PLC
   /// `STOP -> RUN` restart — which invalidates all handles — is transparently
-  /// recovered. [length] is the symbol's byte size.
+  /// recovered. [length] is the symbol's byte size. The resolved handle is
+  /// released (best-effort `releaseHandle`) when the consumer cancels or
+  /// [close] runs while the session is live; on a drop it simply dies with the
+  /// session.
   Stream<AdsNotification> subscribeByName(
     String name, {
     required int length,
@@ -369,21 +435,30 @@ class ResilientAdsClient {
         final inner = sub.inner;
         sub.inner = null;
         await inner?.cancel();
+        await _releaseSubHandle(sub, _current);
       },
     );
     _subs.add(sub);
     final live = _current;
     if (_state == AdsConnectionState.connected && live != null) {
+      sub.armAttemptedOn = live;
       unawaited(_tryArm(live, sub));
     }
+    // Not connected: either the supervisor is mid-establish (its _armAll
+    // catch-up loop picks this sub up before `connected` is emitted) or the
+    // client is down (the next establish arms it).
     return sub.controller.stream;
   }
 
   /// Closes the client for good: stops the supervisor, tears down the live
-  /// session, and completes every stable subscription stream with `onDone`.
+  /// session (releasing resolved symbol handles best-effort first), and
+  /// completes every stable subscription stream with `onDone`.
   ///
   /// Idempotent — a second call awaits the first. Terminal: state becomes
   /// [AdsConnectionState.closed] and no further reconnect is attempted.
+  /// Completes deterministically even if a stable-stream listener is paused or
+  /// a returned stream was never listened to (the done event is delivered
+  /// whenever the consumer next listens/resumes).
   Future<void> close() async {
     if (_closing) {
       await _supervisor;
@@ -396,19 +471,18 @@ class ResilientAdsClient {
     await _supervisor;
 
     // Every sub still in `_subs` is uncancelled (onCancel removes cancelled
-    // ones) and its controller is open (only this loop ever closes it). A
-    // single-subscription controller that was never listened to has a `close()`
-    // future that only completes once listened — awaiting it would hang a caller
-    // who subscribed but never listened — so its close is fire-and-forget there.
+    // ones) and its controller is open (only this loop ever closes it). Every
+    // controller close is fire-and-forget: `close()`'s future completes only
+    // when the done event is DELIVERED, which never happens for a controller
+    // that was subscribed but never listened to — or for one whose listener is
+    // paused (the done event sits in the pause buffer indefinitely). Awaiting
+    // either would hang close(); the done event is still delivered as soon as
+    // the consumer listens/resumes.
     for (final sub in List<_ResilientSub>.of(_subs)) {
       final inner = sub.inner;
       sub.inner = null;
       await inner?.cancel();
-      if (sub.controller.hasListener) {
-        await sub.controller.close();
-      } else {
-        unawaited(sub.controller.close());
-      }
+      unawaited(sub.controller.close());
     }
     _subs.clear();
 
@@ -416,6 +490,10 @@ class ResilientAdsClient {
       _ready.completeError(
         StateError('ResilientAdsClient closed before the first connect'),
       );
+      // Observe the rejection internally: close() before start() means the
+      // observer start() normally attaches never ran, and an un-awaited [ready]
+      // would surface this as an unhandled async error.
+      unawaited(_ready.future.catchError((Object _) {}));
     }
     await _states.close();
   }
@@ -427,24 +505,35 @@ class ResilientAdsClient {
     var attempt = 0;
     while (!_closing) {
       AdsClient? client;
+      var established = false;
       try {
         client = await _redial();
         _current = client;
-        await _armAll(client);
-        attempt = 0;
-        backoff = policy.initialBackoff;
-        if (_ready.isCompleted) {
-          _reconnectCount++;
-          _log('ADS re-established (reconnect #$_reconnectCount)');
-        } else {
-          _log('ADS connected');
+        // close() may have raced the in-flight dial: without this re-check the
+        // supervisor would arm subs, emit `connected` AFTER close, and park on
+        // a loss signal nothing completes (the heartbeat early-returns on
+        // `_closing`) — deadlocking close() and leaking the fresh session. The
+        // second check (after _armAll) covers a close() during the arm await.
+        if (!_closing) {
+          await _armAll(client);
         }
-        _setState(AdsConnectionState.connected);
-        if (!_ready.isCompleted) {
-          _ready.complete();
+        if (!_closing) {
+          established = true;
+          attempt = 0;
+          backoff = policy.initialBackoff;
+          if (_ready.isCompleted) {
+            _reconnectCount++;
+            _log('ADS re-established (reconnect #$_reconnectCount)');
+          } else {
+            _log('ADS connected');
+          }
+          _setState(AdsConnectionState.connected);
+          if (!_ready.isCompleted) {
+            _ready.complete();
+          }
+          _armLossDetection(client);
+          await _lossSignal!.future;
         }
-        _armLossDetection(client);
-        await _lossSignal!.future;
       } catch (e) {
         _log('ADS session error: $e');
       }
@@ -455,17 +544,19 @@ class ResilientAdsClient {
         break;
       }
 
-      attempt++;
-      final max = policy.maxAttempts;
-      if (max != null && attempt >= max) {
-        _log('reconnect budget exhausted after $attempt attempts — giving up');
-        if (!_ready.isCompleted) {
-          _ready.completeError(
-            StateError('ResilientAdsClient gave up after $attempt failed '
-                'connect attempts'),
-          );
+      // Only a FAILED dial consumes the reconnect budget ([ReconnectPolicy.
+      // maxAttempts] counts consecutive failed dials): a session that connected
+      // and later dropped already reset `attempt` to 0, and counting its loss
+      // as a failure would give post-drop cycles only N-1 real redials.
+      if (!established) {
+        attempt++;
+        final max = policy.maxAttempts;
+        if (max != null && attempt >= max) {
+          _log(
+              'reconnect budget exhausted after $attempt attempts — giving up');
+          await _giveUp(attempt);
+          return;
         }
-        break;
       }
       _setState(AdsConnectionState.reconnecting);
       _log('reconnecting in ${backoff.inMilliseconds} ms');
@@ -475,16 +566,59 @@ class ResilientAdsClient {
     _setState(AdsConnectionState.closed);
   }
 
+  /// Permanent give-up teardown (reconnect budget exhausted): rejects [ready]
+  /// if the first connect never succeeded, fires [AdsReconnectGaveUpException]
+  /// into every stable subscription stream and closes it (the documented
+  /// permanent-teardown contract — the streams must never stay silently open),
+  /// then emits [AdsConnectionState.closed] and closes [states].
+  Future<void> _giveUp(int attempts) async {
+    final error = AdsReconnectGaveUpException(
+      'ResilientAdsClient gave up after $attempts failed connect attempts',
+    );
+    if (!_ready.isCompleted) {
+      _ready.completeError(error);
+    }
+    for (final sub in List<_ResilientSub>.of(_subs)) {
+      sub.active = false;
+      final inner = sub.inner;
+      sub.inner = null;
+      await inner?.cancel();
+      // Fire-and-forget close: a subscribed-but-never-listened controller's
+      // close() future only completes once listened (same rationale as close()).
+      sub.controller.addError(error);
+      unawaited(sub.controller.close());
+    }
+    _subs.clear();
+    _setState(AdsConnectionState.closed);
+    await _states.close();
+  }
+
   /// Arms every active subscription against [client]. A single subscription that
   /// fails to arm is logged and skipped (it is retried on the next establish) so
-  /// one bad symbol never aborts the whole session. The snapshot guards against
-  /// a consumer cancelling a sub mid-arm — a now-inactive entry is skipped.
+  /// one bad symbol never aborts the whole session.
+  ///
+  /// The outer loop re-scans until no unarmed sub remains: a subscribe issued
+  /// DURING the per-sub network awaits lands in `_subs` after the snapshot and
+  /// fails the arm-now `connected` check in [_register] (the state flips only
+  /// after this returns) — without the catch-up pass it would sit dormant until
+  /// the next drop. `armAttemptedOn` marks each sub per session so nothing is
+  /// armed twice; a consumer cancelling a sub mid-arm flips `active`, and the
+  /// re-check inside the loop skips the now-inactive entry.
   Future<void> _armAll(AdsClient client) async {
-    for (final sub in List<_ResilientSub>.of(_subs)) {
-      if (!sub.active) {
-        continue;
+    while (true) {
+      final pending = _subs
+          .where((s) => s.active && !identical(s.armAttemptedOn, client))
+          .toList();
+      if (pending.isEmpty) {
+        return;
       }
-      await _tryArm(client, sub);
+      for (final sub in pending) {
+        if (!sub.active) {
+          continue;
+        }
+        sub.armAttemptedOn = client;
+        await _tryArm(client, sub);
+      }
     }
   }
 
@@ -512,6 +646,7 @@ class ResilientAdsClient {
     if (sub.name != null) {
       indexOffset =
           await client.getHandleByName(sub.name!, timeout: sub.timeout);
+      sub.symbolHandle = indexOffset;
     }
 
     sub.inner = client
@@ -607,6 +742,22 @@ class ResilientAdsClient {
 
   // --- Teardown / backoff helpers -----------------------------------------
 
+  /// Best-effort release of [sub]'s resolved symbol handle against [client]
+  /// (SYM_RELEASEHND). A no-op without a handle or a live connection; any wire
+  /// error is swallowed — a release must never throw over, or hang, a teardown.
+  Future<void> _releaseSubHandle(_ResilientSub sub, AdsClient? client) async {
+    final handle = sub.symbolHandle;
+    sub.symbolHandle = null;
+    if (handle == null || client == null || !client.connection.isConnected) {
+      return;
+    }
+    try {
+      await client.releaseHandle(handle, timeout: sub.timeout);
+    } catch (e) {
+      _log('symbol handle release failed (ignored): $e');
+    }
+  }
+
   /// Cancels the heartbeat and closes [client]'s connection if still live. The
   /// stable controllers are left OPEN so the subscriptions can be re-armed on
   /// the next establish.
@@ -620,7 +771,20 @@ class ResilientAdsClient {
   Future<void> _teardownSession(AdsClient? client) async {
     _cancelHeartbeat?.call();
     _cancelHeartbeat = null;
-    if (client != null && client.connection.isConnected) {
+    final live = client != null && client.connection.isConnected;
+    // On a clean close the connection is still live here (close() only signals
+    // loss; nothing closed the socket), so the resolved symbol handles can be
+    // released before the connection goes away. On a drop (or a PLC-restart
+    // re-arm) the handles are dead/invalid — just forget them; the next
+    // establish resolves fresh ones.
+    for (final sub in List<_ResilientSub>.of(_subs)) {
+      if (live && _closing) {
+        await _releaseSubHandle(sub, client);
+      } else {
+        sub.symbolHandle = null;
+      }
+    }
+    if (live) {
       await client.connection.close();
     }
   }
@@ -640,7 +804,12 @@ class ResilientAdsClient {
       return;
     }
     _state = next;
-    _states.add(next);
+    // Tolerate an already-closed controller: close()-before-start() closes
+    // [states] first, and a later start() still runs the supervisor's final
+    // closed transition — adding would throw into the unobserved supervisor.
+    if (!_states.isClosed) {
+      _states.add(next);
+    }
   }
 
   void _log(String message) => _onEvent?.call(message);

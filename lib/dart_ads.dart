@@ -160,7 +160,12 @@ export 'src/client/ads_types.dart' show AdsStateInfo, DeviceInfo;
 /// heartbeat for dead-connection / PLC-restart detection. The low-level API is
 /// unchanged — this is a pure additive layer.
 export 'src/client/resilient_ads_client.dart'
-    show ResilientAdsClient, ReconnectPolicy, AdsConnectionState, AdsRedial;
+    show
+        AdsConnectionState,
+        AdsReconnectGaveUpException,
+        AdsRedial,
+        ReconnectPolicy,
+        ResilientAdsClient;
 
 /// The RAII-style [AdsHandle] helper: a session-scoped wrapper that resolves a
 /// symbol handle, delegates typed/raw read/write to its [AdsClient], and
