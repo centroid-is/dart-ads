@@ -11,4 +11,10 @@ tags:
   # and exclude it deliberately (already excluded by default) with `-x slow`.
   slow:
     skip: "excluded by default; run with: dart test -t slow --run-skipped"
+  # Live-PLC verification (test/hardware): requires a reachable TwinCAT
+  # runtime, so it must never run unattended (CI / the coverage collector have
+  # no PLC). Same skip-by-default pattern as `slow`; run explicitly with:
+  #   ADS_PLC_HOST=... dart test -t hardware --run-skipped
+  hardware:
+    skip: "excluded by default; run with: dart test -t hardware --run-skipped"
   golden:
