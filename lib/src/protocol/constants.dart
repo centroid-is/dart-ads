@@ -115,6 +115,15 @@ abstract final class AdsIndexGroup {
   /// Symbol upload info (`ADSIGRP_SYM_UPLOADINFO`).
   static const int symbolUploadInfo = 0xF00C;
 
+  /// Data-type description upload (`ADSIGRP_SYM_DT_UPLOAD`). Returns the packed
+  /// `AdsDatatypeEntry` blob describing every registered UDT/alias/array type.
+  static const int symbolDtUpload = 0xF00E;
+
+  /// Extended symbol upload info (`ADSIGRP_SYM_UPLOADINFO2`). Returns the symbol
+  /// count/size AND the data-type count/size (the counts/sizes needed to read
+  /// and parse [symbolDtUpload]).
+  static const int symbolUploadInfo2 = 0xF00F;
+
   /// Sum-command batched read (`ADSIGRP_SUMUP_READ`).
   static const int sumUpRead = 0xF080;
 
@@ -126,6 +135,70 @@ abstract final class AdsIndexGroup {
 
   /// Device data (state, name, ...) (`ADSIGRP_DEVICE_DATA`).
   static const int deviceData = 0xF100;
+}
+
+/// ADS base data-type ids (`ADST_*`) — the `dataType` u32 carried by an
+/// `AdsSymbolEntry` / `AdsDatatypeEntry`.
+///
+/// Source: `enum nAdsDatatypeId` in Beckhoff's `TcAdsDef.h` (the base-type ids
+/// are stable across TwinCAT versions; the vendored `AdsDef.h` only reproduces
+/// the handful used by `AdsLib`'s symbol reader — 0x2/0x3/0x4/0x5/0x11/0x12/
+/// 0x13/0x15/0x21 — which agree with the values below). These ids drive the
+/// structured value decoder: they select which `value_codec` function decodes a
+/// scalar leaf. [bigType] (65) marks a complex type (struct/array/enum) whose
+/// layout must be resolved through the data-type registry, never decoded as a
+/// scalar.
+abstract final class AdsDataTypeId {
+  AdsDataTypeId._();
+
+  /// `ADST_VOID`.
+  static const int voidType = 0;
+
+  /// `ADST_INT16` — IEC `INT` (i16).
+  static const int int16 = 2;
+
+  /// `ADST_INT32` — IEC `DINT` (i32).
+  static const int int32 = 3;
+
+  /// `ADST_REAL32` — IEC `REAL` (f32).
+  static const int real32 = 4;
+
+  /// `ADST_REAL64` — IEC `LREAL` (f64).
+  static const int real64 = 5;
+
+  /// `ADST_INT8` — IEC `SINT` (i8).
+  static const int int8 = 16;
+
+  /// `ADST_UINT8` — IEC `USINT`/`BYTE` (u8).
+  static const int uint8 = 17;
+
+  /// `ADST_UINT16` — IEC `UINT`/`WORD` (u16).
+  static const int uint16 = 18;
+
+  /// `ADST_UINT32` — IEC `UDINT`/`DWORD` (u32).
+  static const int uint32 = 19;
+
+  /// `ADST_INT64` — IEC `LINT` (i64).
+  static const int int64 = 20;
+
+  /// `ADST_UINT64` — IEC `ULINT`/`LWORD` (u64).
+  static const int uint64 = 21;
+
+  /// `ADST_STRING` — IEC `STRING` (fixed-length Latin-1).
+  static const int string = 30;
+
+  /// `ADST_WSTRING` — IEC `WSTRING` (fixed-length UTF-16LE).
+  static const int wstring = 31;
+
+  /// `ADST_REAL80` — 80-bit extended float (no Dart codec; decoded as raw).
+  static const int real80 = 32;
+
+  /// `ADST_BIT` — IEC `BOOL` (1 byte on the wire).
+  static const int bit = 33;
+
+  /// `ADST_BIGTYPE` — a complex type (struct/array/enum/alias) whose layout
+  /// must be resolved through the data-type registry, not decoded as a scalar.
+  static const int bigType = 65;
 }
 
 /// Offsets within [AdsIndexGroup.deviceData].

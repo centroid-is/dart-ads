@@ -129,8 +129,29 @@ export 'src/protocol/constants.dart'
         AmsStateFlags,
         AmsPort,
         AdsIndexGroup,
+        AdsDataTypeId,
         AdsDeviceDataOffset,
         AdsState;
+
+/// The data-type (UDT) table public surface: the resolved [AdsType] hierarchy
+/// ([AdsScalarType] / [AdsStructType] / [AdsArrayType] with [AdsStructField] and
+/// [AdsArrayDim]), the [AdsTypeRegistry] that resolves a symbol's declared type
+/// name into an [AdsType] and structurally [AdsTypeRegistry.decode]s /
+/// [AdsTypeRegistry.encode]s raw value bytes, and the raw parsed
+/// [AdsDataTypeEntry] plus the pure [parseDataTypeBlob] parser (the data-type
+/// analogue of the symbol table's [AdsSymbolInfo]). The registry is produced by
+/// `AdsClient.uploadDataTypes()`.
+export 'src/protocol/datatypes.dart'
+    show
+        AdsType,
+        AdsScalarType,
+        AdsStructType,
+        AdsStructField,
+        AdsArrayType,
+        AdsArrayDim,
+        AdsDataTypeEntry,
+        AdsTypeRegistry,
+        parseDataTypeBlob;
 
 /// The ADS error family: the full `AdsDef.h` error table exposed via
 /// [adsErrorName] / [adsErrorText], and the typed [AdsException] (with
@@ -149,7 +170,8 @@ export 'src/router/routing_exception.dart'
 /// commands, with both-levels [AdsException] mapping. Its typed returns
 /// [AdsStateInfo] (from `readState`) and [DeviceInfo] (from `readDeviceInfo`)
 /// are pure value types.
-export 'src/client/ads_client.dart' show AdsClient, SymbolUploadInfo;
+export 'src/client/ads_client.dart'
+    show AdsClient, SymbolUploadInfo, SymbolUploadInfo2;
 export 'src/client/ads_types.dart' show AdsStateInfo, DeviceInfo;
 
 /// The [ResilientAdsClient] (L7): the opt-in self-healing layer over the
