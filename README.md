@@ -86,6 +86,66 @@ typed `read*ByName` / `write*ByName` helpers for every ADS scalar, symbol
 `sumReadWrite`. See the public barrel `package:dart_ads/dart_ads.dart` for the
 full surface.
 
+## Resilient connections (auto-reconnect)
+
+`AmsConnection` / `AdsClient` are single-use: a socket drop tears the connection
+down for good. For long-running applications, `ResilientAdsClient` wraps that
+stack in a supervised, self-healing layer — the caller keeps **one stable
+reference** across drops:
+
+- **Reconnect with backoff.** A supervisor re-dials the underlying connection
+  with exponential backoff and swaps it in transparently.
+- **Connection-state stream.** `states` emits every `AdsConnectionState`
+  transition (`connecting` → `connected` → `reconnecting` → …); `connected`
+  re-appearing after `reconnecting` is the "reconnected" event.
+- **Subscription auto-restore.** `subscribe` / `subscribeByName` hand back **one
+  stable `Stream<AdsNotification>`** that keeps delivering across drops — the
+  handle is re-resolved and the subscription re-armed on every re-establish.
+- **Heartbeat.** An optional `readState` keepalive detects a silent half-open
+  connection and a PLC `STOP → RUN` restart (which invalidates handles).
+
+```dart
+import 'package:dart_ads/dart_ads.dart';
+
+Future<void> main() async {
+  final router = AmsRouter()
+    ..setLocalAddress(AmsNetId.parse('192.168.0.100.1.1'));
+  final plc = AmsNetId.parse('192.168.0.10.1.1');
+  router.addRoute(plc, '192.168.0.10');
+
+  final ads = ResilientAdsClient.overRouter(
+    router, plc, AmsPort.plcTc3,
+    mode: const DirectTarget('192.168.0.10'),
+    policy: const ReconnectPolicy(
+      initialBackoff: Duration(milliseconds: 500),
+      maxBackoff: Duration(seconds: 10),
+      heartbeatInterval: Duration(seconds: 2),
+    ),
+  );
+
+  ads.states.listen((s) => print('ADS state: $s'));
+  await ads.start(); // completes on the first successful connect
+
+  // ONE stable stream — survives reconnects, no manual re-arm:
+  ads.subscribeByName('MAIN.counter', length: 4)
+     .listen((n) => print('counter = ${n.data}'));
+
+  // Reads/writes flow through the current live client (gated on connectivity):
+  if (ads.isConnected) {
+    print('state = ${(await ads.client.readState()).adsState}');
+  }
+
+  // ... later ...
+  await ads.close();
+}
+```
+
+The stable notification stream fires `onError` / `onDone` **only** on a permanent
+teardown (`close()` or the consumer cancelling) — never on a transient drop — so
+recovery handlers never double-fire. (The low-level `AdsClient.subscribe` stream,
+by contrast, fires `onError`(`AdsConnectionException`) immediately followed by
+`onDone` on any drop; handlers there must be idempotent across that pair.)
+
 ## CLI usage
 
 `ads` is a `CommandRunner` with global connection flags shared by every verb and
@@ -216,8 +276,6 @@ Deferred to a future release:
 
 - **DTYPE-01 / DTYPE-02** — richer PLC data-type support (structured / array
   types beyond the current scalar codecs).
-- **RECON-01** — automatic reconnection and subscription re-arming after a
-  dropped connection.
 - **RPC-01** — ADS method (RPC) invocation.
 - **ROUTE-04** — programmatic reverse-route creation over UDP `:48899`.
 - **NOTIF-05** — batched (sum) notifications.
