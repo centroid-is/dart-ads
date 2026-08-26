@@ -11,4 +11,11 @@ tags:
   # and exclude it deliberately (already excluded by default) with `-x slow`.
   slow:
     skip: "excluded by default; run with: dart test -t slow --run-skipped"
+  # Tests that require a REAL Beckhoff/TwinCAT PLC on the network (no mock).
+  # Skipped by default so CI (which has no PLC) never runs them; run against
+  # live hardware with:
+  #   dart test -t hardware --run-skipped
+  # Endpoint is read from ADS_* env vars (see the test for defaults).
+  hardware:
+    skip: "requires a live PLC; run with: dart test -t hardware --run-skipped"
   golden:
