@@ -18,8 +18,9 @@ import 'package:test/test.dart';
 // subItems recursive entries.
 //
 // The type TABLE itself comes from an untrusted PLC, so a registry built from
-// well-FORMED entries can still be hostile: cyclic typeName references and
-// array geometry whose element count cannot tile the declared byte size.
+// well-FORMED entries can still be hostile: cyclic typeName references, array
+// geometry whose element count cannot tile the declared byte size, and struct
+// fields whose declared size contradicts the scalar codec width.
 // ---------------------------------------------------------------------------
 
 /// Builds one byte-exact `AdsDatatypeEntry` (see datatypes_parse_test.dart).
@@ -350,6 +351,76 @@ void main() {
           equals({
             'Pt': {'x': -1, 'y': 7},
           }));
+    });
+  });
+
+  group('F4 — encode/decode contract polish', () {
+    // ST_TestStruct-shaped struct with registered scalar base types.
+    late AdsTypeRegistry reg;
+    setUp(() {
+      reg = _registry([
+        _entry(
+          name: 'ST_T',
+          typeName: '',
+          size: 8,
+          offset: 0,
+          dataType: 65,
+          subEntries: [
+            _entry(
+                name: 'Id', typeName: 'DINT', size: 4, offset: 0, dataType: 3),
+            _entry(
+                name: 'Val', typeName: 'REAL', size: 4, offset: 4, dataType: 4),
+          ],
+        ),
+        _entry(name: 'DINT', typeName: '', size: 4, offset: 0, dataType: 3),
+        _entry(name: 'REAL', typeName: '', size: 4, offset: 0, dataType: 4),
+      ]);
+    });
+
+    test('a: a field size below the codec width throws, never clobbers', () {
+      // The table lies: field A claims a DINT (4-byte codec) in 2 bytes, with
+      // field B packed right behind it — an unchecked encode writes 4 bytes
+      // and silently clobbers B.
+      final lying = _registry([
+        _entry(
+          name: 'ST_Lie',
+          typeName: '',
+          size: 8,
+          offset: 0,
+          dataType: 65,
+          subEntries: [
+            _entry(name: 'A', typeName: 'X', size: 2, offset: 0, dataType: 3),
+            _entry(name: 'B', typeName: 'X', size: 2, offset: 2, dataType: 2),
+          ],
+        ),
+      ]);
+      expect(() => lying.encode(lying.lookup('ST_Lie')!, {'A': 1}),
+          throwsA(isA<MalformedFrameException>()));
+    });
+
+    test('b: an unknown struct-map key throws ArgumentError naming it', () {
+      expect(
+          () => reg.encode(reg.lookup('ST_T')!, {'Id': 1, 'Idd': 2}),
+          throwsA(isA<ArgumentError>()
+              .having((e) => e.message, 'message', contains('Idd'))));
+    });
+
+    test('c: an explicitly-null value for a present key throws ArgumentError',
+        () {
+      expect(() => reg.encode(reg.lookup('ST_T')!, {'Id': null}),
+          throwsA(isA<ArgumentError>()));
+    });
+
+    test(
+        'd: decode of a declared size below the codec width throws '
+        'MalformedFrame, never RangeError', () {
+      final lying = _registry([
+        _entry(name: 'DINT2', typeName: '', size: 2, offset: 0, dataType: 3),
+      ]);
+      expect(() => lying.decode(lying.lookup('DINT2')!, Uint8List(2)),
+          throwsA(isA<MalformedFrameException>()));
+      expect(() => lying.decode(lying.lookup('DINT2')!, Uint8List(2)),
+          isNot(throwsA(isA<RangeError>())));
     });
   });
 }

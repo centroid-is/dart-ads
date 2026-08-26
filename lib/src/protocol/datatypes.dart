@@ -67,8 +67,9 @@
 /// geometry whose element count cannot tile the declared byte size (unbounded
 /// decode amplification) or whose dimension count exceeds the nesting cap;
 /// [AdsTypeRegistry.decode] / [AdsTypeRegistry.encode] cap type-resolution
-/// depth (cyclic typeName references) — all as [MalformedFrameException],
-/// never a stack overflow.
+/// depth (cyclic typeName references) and reject a scalar whose declared size
+/// is smaller than its codec width — all as [MalformedFrameException], never a
+/// `RangeError` or a stack overflow.
 ///
 /// Pure: imports only `dart:typed_data`, `dart:convert` (`latin1`), the local
 /// pure [MalformedFrameException], the [AdsDataTypeId] constants, and the
@@ -95,6 +96,25 @@ const int _kArrayInfoLength = 8;
 /// type), so a cyclic typeName reference in a hostile type table throws instead
 /// of overflowing the stack.
 const int _kMaxNestingDepth = 64;
+
+/// The fixed byte width of each fixed-width scalar codec, keyed by ADST id.
+/// STRING/WSTRING are absent (their declared size IS their width), as are
+/// unmapped ids (decoded as raw bytes). Used to reject a type table whose
+/// declared scalar size is smaller than the codec needs — decoding would
+/// `RangeError`, encoding would silently clobber the adjacent field.
+const Map<int, int> _kScalarCodecWidth = {
+  AdsDataTypeId.bit: 1,
+  AdsDataTypeId.int8: 1,
+  AdsDataTypeId.uint8: 1,
+  AdsDataTypeId.int16: 2,
+  AdsDataTypeId.uint16: 2,
+  AdsDataTypeId.int32: 4,
+  AdsDataTypeId.uint32: 4,
+  AdsDataTypeId.int64: 8,
+  AdsDataTypeId.uint64: 8,
+  AdsDataTypeId.real32: 4,
+  AdsDataTypeId.real64: 8,
+};
 
 // ---------------------------------------------------------------------------
 // One array dimension.
@@ -641,9 +661,9 @@ final class AdsTypeRegistry {
   ///     each element decoded recursively.
   ///
   /// Throws [MalformedFrameException] when [bytes] is shorter than [type]'s
-  /// declared layout requires, or when type resolution nests past
-  /// [_kMaxNestingDepth] levels (a cyclic typeName reference in a hostile type
-  /// table).
+  /// declared layout requires, when a scalar's declared size is smaller than
+  /// its codec width, or when type resolution nests past [_kMaxNestingDepth]
+  /// levels (a cyclic typeName reference in a hostile type table).
   Object? decode(AdsType type, Uint8List bytes) => _decode(type, bytes, 0);
 
   /// [decode] with the resolution [depth] threaded through, mirroring the
@@ -713,7 +733,12 @@ final class AdsTypeRegistry {
 
   /// Decodes a scalar leaf of [adst] from [bytes] (using the leading [size]
   /// bytes). An unmapped ADST id returns the raw byte slice.
+  ///
+  /// Throws [MalformedFrameException] (never `RangeError`) when the declared
+  /// [size] is smaller than the codec's fixed width — a type table that lies
+  /// about a scalar's size must not turn into a raw codec `RangeError`.
   Object? _decodeScalar(int adst, int size, Uint8List bytes) {
+    _requireCodecWidth(adst, size);
     final b = _slice(bytes, 0, size, 'scalar');
     switch (adst) {
       case AdsDataTypeId.bit:
@@ -759,10 +784,14 @@ final class AdsTypeRegistry {
   ///
   /// Accepts a `Map<String, Object?>` for a struct, a `List<Object?>` (nested
   /// for multi-dim) for an array, and the matching scalar Dart value otherwise.
-  /// Throws [ArgumentError] on a value/type shape mismatch or an unencodable
-  /// scalar ADST id, and [MalformedFrameException] when type resolution nests
-  /// past [_kMaxNestingDepth] levels (a cyclic typeName reference in a hostile
-  /// type table).
+  /// Throws [ArgumentError] on a value/type shape mismatch, a struct-map key
+  /// that names no field of the struct (a typo must not silently write zeros
+  /// to live PLC memory), an explicitly-`null` value for a present scalar key
+  /// (omit the key to leave the field zero-filled), or an unencodable scalar
+  /// ADST id. Throws [MalformedFrameException] when the type table itself is
+  /// hostile: a scalar declared smaller than its codec width (writing the
+  /// codec width would clobber the adjacent field), or type resolution nesting
+  /// past [_kMaxNestingDepth] levels (a cyclic typeName reference).
   Uint8List encode(AdsType type, Object? value) {
     final out = Uint8List(type.size);
     _encodeInto(type, value, out, 0, 0);
@@ -789,6 +818,19 @@ final class AdsTypeRegistry {
         if (value is! Map) {
           throw ArgumentError.value(
               value, 'value', 'expected a Map for struct ${type.name}');
+        }
+        final fieldNames = {for (final f in type.fields) f.name};
+        final unknown = [
+          for (final k in value.keys)
+            if (!fieldNames.contains(k)) k
+        ];
+        if (unknown.isNotEmpty) {
+          throw ArgumentError.value(
+              value,
+              'value',
+              'unknown field(s) ${unknown.join(', ')} for struct '
+                  '${type.name} — a mistyped key must not silently encode '
+                  'as zeros');
         }
         for (final f in type.fields) {
           if (!value.containsKey(f.name)) continue; // leave zero-filled
@@ -850,42 +892,74 @@ final class AdsTypeRegistry {
     }
   }
 
-  /// Encodes a scalar [value] of [adst] into exactly [size] bytes.
+  /// Encodes a scalar [value] of [adst] into a buffer no larger than [size]
+  /// bytes (exactly [size] for STRING/WSTRING; the codec's fixed width for the
+  /// numeric types, which the width guard proves fits inside [size]).
+  ///
+  /// Throws [MalformedFrameException] when the declared [size] is smaller than
+  /// the codec's fixed width (writing the codec width anyway would clobber the
+  /// adjacent field), and [ArgumentError] for a `null` [value] — a present
+  /// struct key must carry a real value; omit the key to leave the field
+  /// zero-filled.
   Uint8List _encodeScalar(int adst, int size, Object? value) {
+    _requireCodecWidth(adst, size);
+    if (value == null) {
+      throw ArgumentError.value(
+          value,
+          'value',
+          'null cannot be encoded for scalar ADST id $adst — omit the struct '
+              'key instead to leave the field zero-filled');
+    }
     switch (adst) {
       case AdsDataTypeId.bit:
-        return codec.encodeBool(value! as bool);
+        return codec.encodeBool(value as bool);
       case AdsDataTypeId.int8:
-        return codec.encodeSint(value! as int);
+        return codec.encodeSint(value as int);
       case AdsDataTypeId.uint8:
-        return codec.encodeByte(value! as int);
+        return codec.encodeByte(value as int);
       case AdsDataTypeId.int16:
-        return codec.encodeInt(value! as int);
+        return codec.encodeInt(value as int);
       case AdsDataTypeId.uint16:
-        return codec.encodeWord(value! as int);
+        return codec.encodeWord(value as int);
       case AdsDataTypeId.int32:
-        return codec.encodeDint(value! as int);
+        return codec.encodeDint(value as int);
       case AdsDataTypeId.uint32:
-        return codec.encodeDword(value! as int);
+        return codec.encodeDword(value as int);
       case AdsDataTypeId.int64:
         final buf = Uint8List(8);
-        ByteData.sublistView(buf).setInt64(0, value! as int, Endian.little);
+        ByteData.sublistView(buf).setInt64(0, value as int, Endian.little);
         return buf;
       case AdsDataTypeId.uint64:
         final buf = Uint8List(8);
-        ByteData.sublistView(buf).setUint64(0, value! as int, Endian.little);
+        ByteData.sublistView(buf).setUint64(0, value as int, Endian.little);
         return buf;
       case AdsDataTypeId.real32:
-        return codec.encodeReal(value! as double);
+        return codec.encodeReal(value as double);
       case AdsDataTypeId.real64:
-        return codec.encodeLreal(value! as double);
+        return codec.encodeLreal(value as double);
       case AdsDataTypeId.string:
-        return codec.encodeString(value! as String, size);
+        return codec.encodeString(value as String, size);
       case AdsDataTypeId.wstring:
-        return codec.encodeWString(value! as String, size);
+        return codec.encodeWString(value as String, size);
       default:
         throw ArgumentError.value(
             adst, 'adst', 'no encoder for ADST id $adst (size $size)');
+    }
+  }
+
+  /// Throws [MalformedFrameException] when [size] is smaller than the fixed
+  /// codec width of [adst] (no-op for STRING/WSTRING and unmapped ids, whose
+  /// width IS the declared size). Shared by [_decodeScalar] (where the codec
+  /// would `RangeError`) and [_encodeScalar] (where the codec would silently
+  /// clobber the adjacent field).
+  static void _requireCodecWidth(int adst, int size) {
+    final width = _kScalarCodecWidth[adst];
+    if (width != null && size < width) {
+      throw MalformedFrameException(
+        'scalar ADST id $adst needs $width bytes but the type table declares '
+        'size $size (inconsistent type table)',
+        length: size,
+      );
     }
   }
 
