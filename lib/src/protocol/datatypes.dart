@@ -62,6 +62,14 @@
 /// over-read. A per-entry recursion-depth cap guards a hostile deeply-nested
 /// sub-item chain.
 ///
+/// The REGISTRY layer is hardened the same way, because a well-formed blob can
+/// still describe a hostile type table: [AdsTypeRegistry.build] rejects array
+/// geometry whose element count cannot tile the declared byte size (unbounded
+/// decode amplification) or whose dimension count exceeds the nesting cap;
+/// [AdsTypeRegistry.decode] / [AdsTypeRegistry.encode] cap type-resolution
+/// depth (cyclic typeName references) — all as [MalformedFrameException],
+/// never a stack overflow.
+///
 /// Pure: imports only `dart:typed_data`, `dart:convert` (`latin1`), the local
 /// pure [MalformedFrameException], the [AdsDataTypeId] constants, and the
 /// `value_codec` scalar codec. No `dart:async` / `dart:io`.
@@ -82,7 +90,10 @@ const int _kArrayInfoLength = 8;
 
 /// Defensive cap on sub-item recursion depth. Real TwinCAT UDTs nest a handful
 /// of levels; a hostile blob claiming thousands of levels is rejected before it
-/// can exhaust the Dart stack.
+/// can exhaust the Dart stack. The same cap bounds decode/encode TYPE
+/// resolution (a struct field or array element resolving to another registered
+/// type), so a cyclic typeName reference in a hostile type table throws instead
+/// of overflowing the stack.
 const int _kMaxNestingDepth = 64;
 
 // ---------------------------------------------------------------------------
@@ -411,6 +422,7 @@ final class AdsStructField {
     required this.offset,
     required this.size,
     required this.adsDataType,
+    this.inlineType,
   });
 
   /// The field name.
@@ -426,8 +438,15 @@ final class AdsStructField {
   final int size;
 
   /// The field's ADS base data-type id (used as the scalar-decode fallback when
-  /// [typeName] is not itself a registered type).
+  /// [typeName] is not itself a registered type and [inlineType] is absent).
   final int adsDataType;
+
+  /// The type synthesized from the field's OWN sub-entry when it carried array
+  /// dimensions or struct sub-items (the ground truth for the field's layout).
+  /// Used by decode/encode when [typeName] is not registered top-level, so an
+  /// `ARRAY [0..9] OF DINT` field never silently truncates to its first
+  /// element. `null` for a plain scalar field.
+  final AdsType? inlineType;
 
   @override
   String toString() => 'AdsStructField($name: $typeName @ $offset, $size B)';
@@ -489,6 +508,11 @@ final class AdsTypeRegistry {
   /// Builds a registry by resolving every top-level [entries] record into an
   /// [AdsType]. A later duplicate name overwrites an earlier one (TwinCAT does
   /// not emit duplicates; last-wins is a defensive choice).
+  ///
+  /// Throws [MalformedFrameException] when an entry's array geometry is
+  /// hostile: an element count whose product overflows u32 or cannot tile the
+  /// declared byte size (which would let a tiny buffer decode into a
+  /// multi-million-element list), or more dimensions than the nesting cap.
   factory AdsTypeRegistry.build(List<AdsDataTypeEntry> entries) {
     final types = <String, AdsType>{};
     for (final e in entries) {
@@ -514,14 +538,47 @@ final class AdsTypeRegistry {
   /// Resolves an [AdsDataTypeEntry] into an [AdsType].
   ///
   /// An entry with array dimensions is an [AdsArrayType]; else an entry with
-  /// sub-items is an [AdsStructType]; else it is an [AdsScalarType].
+  /// sub-items is an [AdsStructType]; else it is an [AdsScalarType]. A struct
+  /// field whose sub-entry carries its own array dimensions or sub-items gets
+  /// that layout synthesized into [AdsStructField.inlineType] (recursively), so
+  /// decode/encode keep the ground truth even when the field's declared type
+  /// name is not registered top-level.
+  ///
+  /// Throws [MalformedFrameException] on hostile array geometry: a dimension
+  /// count above [_kMaxNestingDepth], an element-count product overflowing u32,
+  /// or a product that cannot tile [AdsDataTypeEntry.size] into equal non-empty
+  /// elements (which would otherwise yield a zero/garbage element stride and
+  /// unbounded decode amplification).
   static AdsType _typeFromEntry(AdsDataTypeEntry e) {
     if (e.arrayInfo.isNotEmpty) {
+      if (e.arrayInfo.length > _kMaxNestingDepth) {
+        throw MalformedFrameException(
+          'array type ${e.name} declares ${e.arrayInfo.length} dimensions, '
+          'more than the $_kMaxNestingDepth-level cap (hostile type table)',
+          length: e.arrayInfo.length,
+        );
+      }
       var totalElements = 1;
       for (final d in e.arrayInfo) {
         totalElements *= d.elements;
+        if (totalElements > 0xFFFFFFFF) {
+          throw MalformedFrameException(
+            'array type ${e.name} declares an element count that overflows '
+            'u32 (hostile type table)',
+            length: e.size,
+          );
+        }
       }
       final elementSize = totalElements > 0 ? e.size ~/ totalElements : 0;
+      if (elementSize * totalElements != e.size ||
+          (totalElements > 0 && elementSize == 0)) {
+        throw MalformedFrameException(
+          'array type ${e.name} declares $totalElements elements that cannot '
+          'tile its ${e.size}-byte size into equal non-empty elements '
+          '(hostile type table)',
+          length: e.size,
+        );
+      }
       return AdsArrayType(
         name: e.name,
         size: e.size,
@@ -545,6 +602,9 @@ final class AdsTypeRegistry {
               offset: f.offset,
               size: f.size,
               adsDataType: f.dataType,
+              inlineType: f.arrayInfo.isNotEmpty || f.subItems.isNotEmpty
+                  ? _typeFromEntry(f)
+                  : null,
             ),
         ]),
       );
@@ -581,8 +641,23 @@ final class AdsTypeRegistry {
   ///     each element decoded recursively.
   ///
   /// Throws [MalformedFrameException] when [bytes] is shorter than [type]'s
-  /// declared layout requires.
-  Object? decode(AdsType type, Uint8List bytes) {
+  /// declared layout requires, or when type resolution nests past
+  /// [_kMaxNestingDepth] levels (a cyclic typeName reference in a hostile type
+  /// table).
+  Object? decode(AdsType type, Uint8List bytes) => _decode(type, bytes, 0);
+
+  /// [decode] with the resolution [depth] threaded through, mirroring the
+  /// parser's [_kMaxNestingDepth] guard: each struct-field / array-element
+  /// resolution recurses one level deeper, so a cyclic type table throws
+  /// instead of overflowing the stack.
+  Object? _decode(AdsType type, Uint8List bytes, int depth) {
+    if (depth > _kMaxNestingDepth) {
+      throw MalformedFrameException(
+        'decoding ${type.name} resolves types deeper than the '
+        '$_kMaxNestingDepth-level cap (cyclic or hostile type table)',
+        length: depth,
+      );
+    }
     switch (type) {
       case AdsScalarType():
         return _decodeScalar(type.adsDataType, type.size, bytes);
@@ -590,25 +665,27 @@ final class AdsTypeRegistry {
         final map = <String, Object?>{};
         for (final f in type.fields) {
           final slice = _slice(bytes, f.offset, f.size, 'field ${f.name}');
-          final fieldType = _types[f.typeName];
+          final fieldType = _types[f.typeName] ?? f.inlineType;
           map[f.name] = fieldType != null
-              ? decode(fieldType, slice)
+              ? _decode(fieldType, slice, depth + 1)
               : _decodeScalar(f.adsDataType, f.size, slice);
         }
         return map;
       case AdsArrayType():
-        return _decodeArrayDim(type, bytes, 0, 0);
+        return _decodeArrayDim(type, bytes, 0, 0, depth);
     }
   }
 
   /// Recursively decodes one array dimension [dim] of [type], starting at byte
   /// [base]. The innermost dimension decodes elements; outer dimensions build
-  /// nested lists.
+  /// nested lists. [depth] is the type-resolution depth of the array itself;
+  /// each element decoded via a resolved element type recurses one deeper.
   List<Object?> _decodeArrayDim(
     AdsArrayType type,
     Uint8List bytes,
     int dim,
     int base,
+    int depth,
   ) {
     final d = type.dimensions[dim];
     // Stride of one entry in THIS dimension = element size × the product of all
@@ -623,11 +700,11 @@ final class AdsTypeRegistry {
     for (var i = 0; i < d.elements; i++) {
       final at = base + i * stride;
       if (dim + 1 < type.dimensions.length) {
-        out.add(_decodeArrayDim(type, bytes, dim + 1, at));
+        out.add(_decodeArrayDim(type, bytes, dim + 1, at, depth));
       } else {
         final slice = _slice(bytes, at, type.elementSize, 'array element');
         out.add(elementType != null
-            ? decode(elementType, slice)
+            ? _decode(elementType, slice, depth + 1)
             : _decodeScalar(type.elementAdsDataType, type.elementSize, slice));
       }
     }
@@ -683,15 +760,27 @@ final class AdsTypeRegistry {
   /// Accepts a `Map<String, Object?>` for a struct, a `List<Object?>` (nested
   /// for multi-dim) for an array, and the matching scalar Dart value otherwise.
   /// Throws [ArgumentError] on a value/type shape mismatch or an unencodable
-  /// scalar ADST id.
+  /// scalar ADST id, and [MalformedFrameException] when type resolution nests
+  /// past [_kMaxNestingDepth] levels (a cyclic typeName reference in a hostile
+  /// type table).
   Uint8List encode(AdsType type, Object? value) {
     final out = Uint8List(type.size);
-    _encodeInto(type, value, out, 0);
+    _encodeInto(type, value, out, 0, 0);
     return out;
   }
 
-  /// Encodes [value] against [type] into [out] at byte [base].
-  void _encodeInto(AdsType type, Object? value, Uint8List out, int base) {
+  /// Encodes [value] against [type] into [out] at byte [base]. [depth] is the
+  /// type-resolution depth, guarded like [_decode] so a cyclic type table
+  /// throws instead of overflowing the stack.
+  void _encodeInto(
+      AdsType type, Object? value, Uint8List out, int base, int depth) {
+    if (depth > _kMaxNestingDepth) {
+      throw MalformedFrameException(
+        'encoding ${type.name} resolves types deeper than the '
+        '$_kMaxNestingDepth-level cap (cyclic or hostile type table)',
+        length: depth,
+      );
+    }
     switch (type) {
       case AdsScalarType():
         final enc = _encodeScalar(type.adsDataType, type.size, value);
@@ -704,27 +793,30 @@ final class AdsTypeRegistry {
         for (final f in type.fields) {
           if (!value.containsKey(f.name)) continue; // leave zero-filled
           final fieldValue = value[f.name];
-          final fieldType = _types[f.typeName];
+          final fieldType = _types[f.typeName] ?? f.inlineType;
           if (fieldType != null) {
-            _encodeInto(fieldType, fieldValue, out, base + f.offset);
+            _encodeInto(fieldType, fieldValue, out, base + f.offset, depth + 1);
           } else {
             final enc = _encodeScalar(f.adsDataType, f.size, fieldValue);
             out.setRange(base + f.offset, base + f.offset + enc.length, enc);
           }
         }
       case AdsArrayType():
-        _encodeArrayDim(type, value, out, base, 0);
+        _encodeArrayDim(type, value, out, base, 0, depth);
     }
   }
 
   /// Encodes one array dimension [dim] of [type] from a (possibly nested) list
-  /// [value] into [out] at byte [base].
+  /// [value] into [out] at byte [base]. [depth] is the type-resolution depth of
+  /// the array itself; each element encoded via a resolved element type
+  /// recurses one deeper.
   void _encodeArrayDim(
     AdsArrayType type,
     Object? value,
     Uint8List out,
     int base,
     int dim,
+    int depth,
   ) {
     if (value is! List) {
       throw ArgumentError.value(
@@ -747,9 +839,9 @@ final class AdsTypeRegistry {
     for (var i = 0; i < d.elements; i++) {
       final at = base + i * stride;
       if (dim + 1 < type.dimensions.length) {
-        _encodeArrayDim(type, value[i], out, at, dim + 1);
+        _encodeArrayDim(type, value[i], out, at, dim + 1, depth);
       } else if (elementType != null) {
-        _encodeInto(elementType, value[i], out, at);
+        _encodeInto(elementType, value[i], out, at, depth + 1);
       } else {
         final enc =
             _encodeScalar(type.elementAdsDataType, type.elementSize, value[i]);
